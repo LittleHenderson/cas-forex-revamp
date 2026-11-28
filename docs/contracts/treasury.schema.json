@@ -282,6 +282,46 @@
               "$ref": "#/$defs/timestamp"
             }
           ]
+        },
+        "submitted_at": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/timestamp"
+            }
+          ]
+        },
+        "conversion_status": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "conversion_client_ref": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "maxLength": 160
+            }
+          ]
+        },
+        "conversion_tx_id": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "maxLength": 160
+            }
+          ]
+        },
+        "withdrawal_status": {
+          "type": "string",
+          "maxLength": 64
         }
       }
     },

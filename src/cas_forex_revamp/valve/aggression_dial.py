@@ -792,6 +792,48 @@ def _compute_audit_sha256(
     return h.hexdigest()
 
 
+def resolve_live_effective_caps(
+    risk_bps: int,
+    ai_discretion_enabled: bool,
+    ai_discretion_ceiling_bps: int,
+    *,
+    live_mode: bool,
+    confirmed_ceiling_bps: int,
+    confirmed_scope: str,
+    scope_id: str,
+    confirmed_at: str,
+) -> tuple[int, bool, int, bool]:
+    """Fail-closed LIVE high-risk provenance gate (Scan-Bundle-3 Finding 1).
+
+    In DEMO mode (live_mode=False), returns inputs unchanged.
+    In LIVE mode (live_mode=True), effective base risk and AI discretion ceiling
+    cannot reach >= HIGH_RISK_MIN_BPS (80 bps) unless durable LIVE confirmation
+    provenance matches the exact scope_id, carries a non-empty timestamp, and
+    covers the reachable risk level. Unconfirmed LIVE states clamp strictly to
+    <= 79 bps (HIGH_RISK_MIN_BPS - 1).
+    """
+    if not live_mode:
+        return (int(risk_bps), bool(ai_discretion_enabled), int(ai_discretion_ceiling_bps), True)
+    clean_scope = str(scope_id or "").strip()
+    clean_conf_scope = str(confirmed_scope or "").strip()
+    clean_conf_at = str(confirmed_at or "").strip()
+    conf_ceil = (
+        int(confirmed_ceiling_bps)
+        if isinstance(confirmed_ceiling_bps, int) and type(confirmed_ceiling_bps) is not bool
+        else 0
+    )
+    prov_valid = (
+        bool(clean_scope)
+        and clean_conf_scope == clean_scope
+        and bool(clean_conf_at)
+        and HIGH_RISK_MIN_BPS <= conf_ceil <= MAX_RISK_BPS
+    )
+    live_cap = min(MAX_RISK_BPS, conf_ceil) if prov_valid else (HIGH_RISK_MIN_BPS - 1)
+    eff_base = min(int(risk_bps), live_cap)
+    eff_ceil = min(int(ai_discretion_ceiling_bps), live_cap)
+    return (eff_base, bool(ai_discretion_enabled), eff_ceil, prov_valid)
+
+
 class AggressionDialStore:
     """Thread-safe SQLite WAL store for Master & Section B.5 5-Tier Aggression Dials (20..100 bps).
 
@@ -982,6 +1024,10 @@ class AggressionDialStore:
                         auto_shift_enabled INTEGER NOT NULL,
                         ai_discretion_enabled INTEGER NOT NULL DEFAULT 1,
                         ai_discretion_ceiling_bps INTEGER NOT NULL DEFAULT 100,
+                        live_high_risk_confirmed_ceiling_bps INTEGER NOT NULL DEFAULT 0,
+                        live_high_risk_confirmed_scope TEXT NOT NULL DEFAULT '',
+                        live_high_risk_confirmed_at TEXT NOT NULL DEFAULT '',
+                        live_high_risk_confirmed_by TEXT NOT NULL DEFAULT '',
                         updated_at TEXT NOT NULL,
                         updated_by TEXT NOT NULL
                     )
@@ -1002,6 +1048,30 @@ class AggressionDialStore:
                     )
                     """
                 )
+                state_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(dial_state)").fetchall()
+                }
+                if "live_high_risk_confirmed_ceiling_bps" not in state_cols:
+                    conn.execute(
+                        "ALTER TABLE dial_state "
+                        "ADD COLUMN live_high_risk_confirmed_ceiling_bps INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "live_high_risk_confirmed_scope" not in state_cols:
+                    conn.execute(
+                        "ALTER TABLE dial_state "
+                        "ADD COLUMN live_high_risk_confirmed_scope TEXT NOT NULL DEFAULT ''"
+                    )
+                if "live_high_risk_confirmed_at" not in state_cols:
+                    conn.execute(
+                        "ALTER TABLE dial_state "
+                        "ADD COLUMN live_high_risk_confirmed_at TEXT NOT NULL DEFAULT ''"
+                    )
+                if "live_high_risk_confirmed_by" not in state_cols:
+                    conn.execute(
+                        "ALTER TABLE dial_state "
+                        "ADD COLUMN live_high_risk_confirmed_by TEXT NOT NULL DEFAULT ''"
+                    )
                 tier_cols = {
                     str(r["name"])
                     for r in conn.execute("PRAGMA table_info(dial_tiers)").fetchall()
@@ -1142,7 +1212,9 @@ class AggressionDialStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = conn.execute(
-                    "SELECT master_risk_bps, ai_discretion_enabled, ai_discretion_ceiling_bps "
+                    "SELECT master_risk_bps, ai_discretion_enabled, ai_discretion_ceiling_bps, "
+                    "live_high_risk_confirmed_ceiling_bps, live_high_risk_confirmed_scope, "
+                    "live_high_risk_confirmed_at, live_high_risk_confirmed_by "
                     "FROM dial_state WHERE scope_id = ?",
                     (self._scope_id,),
                 ).fetchone()
@@ -1153,21 +1225,56 @@ class AggressionDialStore:
                 prev_bps = int(cur["master_risk_bps"])
                 prev_discretion = bool(int(cur["ai_discretion_enabled"]))
                 prev_ceiling = int(cur["ai_discretion_ceiling_bps"])
+                prev_conf_ceil = int(cur["live_high_risk_confirmed_ceiling_bps"] or 0)
+                prev_conf_scope = str(cur["live_high_risk_confirmed_scope"] or "")
+                prev_conf_at = str(cur["live_high_risk_confirmed_at"] or "")
+                prev_conf_by = str(cur["live_high_risk_confirmed_by"] or "")
                 new_discretion = (
                     prev_discretion if discretion_override is None else discretion_override
                 )
                 new_ceiling = prev_ceiling if validated_ceiling is None else validated_ceiling
+                max_reachable_bps = (
+                    max(validated_bps, new_ceiling) if new_discretion else validated_bps
+                )
+                _enforce_live_high_risk_gate(
+                    risk_bps=max_reachable_bps,
+                    live_mode=live_mode,
+                    high_risk_confirmed=high_risk_confirmed,
+                    context="master dial / inherited ai_discretion_ceiling_bps",
+                )
+                if live_mode:
+                    if high_risk_confirmed and max_reachable_bps >= HIGH_RISK_MIN_BPS:
+                        new_conf_ceil = max_reachable_bps
+                        new_conf_scope = self._scope_id
+                        new_conf_at = now_iso
+                        new_conf_by = clean_actor
+                    else:
+                        new_conf_ceil = 0
+                        new_conf_scope = ""
+                        new_conf_at = ""
+                        new_conf_by = ""
+                else:
+                    new_conf_ceil = prev_conf_ceil
+                    new_conf_scope = prev_conf_scope
+                    new_conf_at = prev_conf_at
+                    new_conf_by = prev_conf_by
                 flag_int = 1 if new_discretion else 0
 
                 conn.execute(
                     "UPDATE dial_state SET master_risk_bps = ?, auto_shift_enabled = ?, "
                     "ai_discretion_enabled = ?, ai_discretion_ceiling_bps = ?, "
+                    "live_high_risk_confirmed_ceiling_bps = ?, live_high_risk_confirmed_scope = ?, "
+                    "live_high_risk_confirmed_at = ?, live_high_risk_confirmed_by = ?, "
                     "updated_at = ?, updated_by = ? WHERE scope_id = ?",
                     (
                         validated_bps,
                         flag_int,
                         flag_int,
                         new_ceiling,
+                        new_conf_ceil,
+                        new_conf_scope,
+                        new_conf_at,
+                        new_conf_by,
                         now_iso,
                         clean_actor,
                         self._scope_id,
@@ -1195,7 +1302,7 @@ class AggressionDialStore:
                 conn.execute("ROLLBACK")
                 raise
 
-        return self.snapshot(owner_controls_allowed=owner_controls_allowed)
+        return self.snapshot(owner_controls_allowed=owner_controls_allowed, live_mode=live_mode)
 
     def set_ai_discretion(
         self,
@@ -1222,7 +1329,9 @@ class AggressionDialStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = conn.execute(
-                    "SELECT ai_discretion_enabled, ai_discretion_ceiling_bps "
+                    "SELECT master_risk_bps, ai_discretion_enabled, ai_discretion_ceiling_bps, "
+                    "live_high_risk_confirmed_ceiling_bps, live_high_risk_confirmed_scope, "
+                    "live_high_risk_confirmed_at, live_high_risk_confirmed_by "
                     "FROM dial_state WHERE scope_id = ?",
                     (self._scope_id,),
                 ).fetchone()
@@ -1230,24 +1339,71 @@ class AggressionDialStore:
                     raise AggressionDialError(
                         f"Missing dial_state row for scope {self._scope_id!r}"
                     )
+                cur_master_bps = int(cur["master_risk_bps"])
                 prev_enabled = bool(int(cur["ai_discretion_enabled"]))
                 prev_ceiling = int(cur["ai_discretion_ceiling_bps"])
+                prev_conf_ceil = int(cur["live_high_risk_confirmed_ceiling_bps"] or 0)
+                prev_conf_scope = str(cur["live_high_risk_confirmed_scope"] or "")
+                prev_conf_at = str(cur["live_high_risk_confirmed_at"] or "")
+                prev_conf_by = str(cur["live_high_risk_confirmed_by"] or "")
                 target_ceiling = prev_ceiling if validated_ceiling is None else validated_ceiling
+                max_reachable_bps = (
+                    max(cur_master_bps, target_ceiling) if clean_enabled else cur_master_bps
+                )
 
                 if clean_enabled:
                     _enforce_live_high_risk_gate(
-                        risk_bps=target_ceiling,
+                        risk_bps=max_reachable_bps,
                         live_mode=live_mode,
                         high_risk_confirmed=high_risk_confirmed,
                         context="ai_discretion_ceiling_bps",
                     )
 
+                if live_mode:
+                    if clean_enabled and high_risk_confirmed and max_reachable_bps >= HIGH_RISK_MIN_BPS:
+                        new_conf_ceil = max_reachable_bps
+                        new_conf_scope = self._scope_id
+                        new_conf_at = now_iso
+                        new_conf_by = clean_actor
+                    elif max_reachable_bps < HIGH_RISK_MIN_BPS:
+                        new_conf_ceil = 0
+                        new_conf_scope = ""
+                        new_conf_at = ""
+                        new_conf_by = ""
+                    else:
+                        new_conf_ceil = (
+                            min(prev_conf_ceil, max_reachable_bps)
+                            if prev_conf_ceil >= HIGH_RISK_MIN_BPS
+                            else 0
+                        )
+                        new_conf_scope = prev_conf_scope if new_conf_ceil >= HIGH_RISK_MIN_BPS else ""
+                        new_conf_at = prev_conf_at if new_conf_ceil >= HIGH_RISK_MIN_BPS else ""
+                        new_conf_by = prev_conf_by if new_conf_ceil >= HIGH_RISK_MIN_BPS else ""
+                else:
+                    new_conf_ceil = prev_conf_ceil
+                    new_conf_scope = prev_conf_scope
+                    new_conf_at = prev_conf_at
+                    new_conf_by = prev_conf_by
+
                 flag_int = 1 if clean_enabled else 0
                 conn.execute(
                     "UPDATE dial_state SET auto_shift_enabled = ?, ai_discretion_enabled = ?, "
-                    "ai_discretion_ceiling_bps = ?, updated_at = ?, updated_by = ? "
+                    "ai_discretion_ceiling_bps = ?, live_high_risk_confirmed_ceiling_bps = ?, "
+                    "live_high_risk_confirmed_scope = ?, live_high_risk_confirmed_at = ?, "
+                    "live_high_risk_confirmed_by = ?, updated_at = ?, updated_by = ? "
                     "WHERE scope_id = ?",
-                    (flag_int, flag_int, target_ceiling, now_iso, clean_actor, self._scope_id),
+                    (
+                        flag_int,
+                        flag_int,
+                        target_ceiling,
+                        new_conf_ceil,
+                        new_conf_scope,
+                        new_conf_at,
+                        new_conf_by,
+                        now_iso,
+                        clean_actor,
+                        self._scope_id,
+                    ),
                 )
                 self._append_audit_locked(
                     conn,
@@ -1268,7 +1424,7 @@ class AggressionDialStore:
                 conn.execute("ROLLBACK")
                 raise
 
-        return self.snapshot(owner_controls_allowed=owner_controls_allowed)
+        return self.snapshot(owner_controls_allowed=owner_controls_allowed, live_mode=live_mode)
 
     def set_auto_shift(
         self,
@@ -1315,13 +1471,39 @@ class AggressionDialStore:
         with self._lock, closing(self._connect_rw()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                master_st = conn.execute(
+                    "SELECT ai_discretion_ceiling_bps, live_high_risk_confirmed_ceiling_bps "
+                    "FROM dial_state WHERE scope_id = ?",
+                    (self._scope_id,),
+                ).fetchone()
                 cur = conn.execute(
-                    "SELECT risk_bps FROM dial_tiers WHERE scope_id = ? AND tier_id = ?",
+                    "SELECT risk_bps, ai_discretion_enabled FROM dial_tiers WHERE scope_id = ? AND tier_id = ?",
                     (self._scope_id, tier_id),
                 ).fetchone()
                 if cur is None:
                     raise AggressionDialError(f"Missing dial_tiers row for {tier_id!r}")
                 prev_bps = int(cur["risk_bps"])
+                tier_ai_en = bool(int(cur["ai_discretion_enabled"]))
+                master_ceil = (
+                    int(master_st["ai_discretion_ceiling_bps"])
+                    if master_st is not None
+                    else DEFAULT_AI_DISCRETION_CEILING_BPS
+                )
+                tier_reachable = max(validated_bps, master_ceil) if tier_ai_en else validated_bps
+                _enforce_live_high_risk_gate(
+                    risk_bps=tier_reachable,
+                    live_mode=live_mode,
+                    high_risk_confirmed=high_risk_confirmed,
+                    context=f"tier {tier_id} / inherited ai_discretion_ceiling_bps",
+                )
+                if live_mode and high_risk_confirmed and tier_reachable >= HIGH_RISK_MIN_BPS and master_st is not None:
+                    prev_conf = int(master_st["live_high_risk_confirmed_ceiling_bps"] or 0)
+                    conn.execute(
+                        "UPDATE dial_state SET live_high_risk_confirmed_ceiling_bps = ?, "
+                        "live_high_risk_confirmed_scope = ?, live_high_risk_confirmed_at = ?, "
+                        "live_high_risk_confirmed_by = ? WHERE scope_id = ?",
+                        (max(prev_conf, tier_reachable), self._scope_id, now_iso, clean_actor, self._scope_id),
+                    )
                 conn.execute(
                     "UPDATE dial_tiers SET risk_bps = ?, updated_at = ?, updated_by = ? "
                     "WHERE scope_id = ? AND tier_id = ?",
@@ -1345,7 +1527,7 @@ class AggressionDialStore:
                 conn.execute("ROLLBACK")
                 raise
 
-        return self.snapshot(owner_controls_allowed=owner_controls_allowed)
+        return self.snapshot(owner_controls_allowed=owner_controls_allowed, live_mode=live_mode)
 
     def set_tier_ai_discretion(
         self,
@@ -1420,7 +1602,7 @@ class AggressionDialStore:
                 conn.execute("ROLLBACK")
                 raise
 
-        return self.snapshot(owner_controls_allowed=owner_controls_allowed)
+        return self.snapshot(owner_controls_allowed=owner_controls_allowed, live_mode=live_mode)
 
     def set_all_tiers_ai_discretion(
         self,
@@ -1482,7 +1664,7 @@ class AggressionDialStore:
                 conn.execute("ROLLBACK")
                 raise
 
-        return self.snapshot(owner_controls_allowed=owner_controls_allowed)
+        return self.snapshot(owner_controls_allowed=owner_controls_allowed, live_mode=live_mode)
 
     def sync_all_tiers_to_master(
         self,
@@ -1503,7 +1685,8 @@ class AggressionDialStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 cur = conn.execute(
-                    "SELECT master_risk_bps, ai_discretion_enabled FROM dial_state WHERE scope_id = ?",
+                    "SELECT master_risk_bps, ai_discretion_enabled, ai_discretion_ceiling_bps, "
+                    "live_high_risk_confirmed_ceiling_bps FROM dial_state WHERE scope_id = ?",
                     (self._scope_id,),
                 ).fetchone()
                 if cur is None:
@@ -1512,12 +1695,22 @@ class AggressionDialStore:
                     )
                 master_bps = int(cur["master_risk_bps"])
                 master_ai_int = int(cur["ai_discretion_enabled"])
+                master_ceil = int(cur["ai_discretion_ceiling_bps"])
+                sync_reachable = max(master_bps, master_ceil) if bool(master_ai_int) else master_bps
                 _enforce_live_high_risk_gate(
-                    risk_bps=master_bps,
+                    risk_bps=sync_reachable,
                     live_mode=live_mode,
                     high_risk_confirmed=high_risk_confirmed,
                     context="sync_all_tiers_to_master",
                 )
+                if live_mode and high_risk_confirmed and sync_reachable >= HIGH_RISK_MIN_BPS:
+                    prev_conf = int(cur["live_high_risk_confirmed_ceiling_bps"] or 0)
+                    conn.execute(
+                        "UPDATE dial_state SET live_high_risk_confirmed_ceiling_bps = ?, "
+                        "live_high_risk_confirmed_scope = ?, live_high_risk_confirmed_at = ?, "
+                        "live_high_risk_confirmed_by = ? WHERE scope_id = ?",
+                        (max(prev_conf, sync_reachable), self._scope_id, now_iso, clean_actor, self._scope_id),
+                    )
                 conn.execute(
                     "UPDATE dial_tiers SET risk_bps = ?, ai_discretion_enabled = ?, updated_at = ?, updated_by = ? "
                     "WHERE scope_id = ?",
@@ -1540,7 +1733,7 @@ class AggressionDialStore:
                 conn.execute("ROLLBACK")
                 raise
 
-        return self.snapshot(owner_controls_allowed=owner_controls_allowed)
+        return self.snapshot(owner_controls_allowed=owner_controls_allowed, live_mode=live_mode)
 
     def apply_stagger_preset(
         self,
@@ -1635,7 +1828,7 @@ class AggressionDialStore:
                 conn.execute("ROLLBACK")
                 raise
 
-        return self.snapshot(owner_controls_allowed=owner_controls_allowed)
+        return self.snapshot(owner_controls_allowed=owner_controls_allowed, live_mode=live_mode)
 
     def snapshot(
         self,
@@ -1646,6 +1839,7 @@ class AggressionDialStore:
         valve_score: Decimal = Decimal("0.60"),
         owner_controls_allowed: bool = True,
         tier_contexts: Mapping[str, Mapping[str, Any]] | None = None,
+        live_mode: bool = False,
     ) -> dict[str, Any]:
         """Strictly zero-write read-only snapshot (?mode=ro + PRAGMA query_only=ON).
 
@@ -1656,11 +1850,14 @@ class AggressionDialStore:
         dd = _validate_decimal(drawdown_pct, "drawdown_pct", non_negative=True)
         v_score = _validate_valve_score(valve_score)
         owner_ok = _validate_bool(owner_controls_allowed, "owner_controls_allowed")
+        live_ok = _validate_bool(live_mode, "live_mode")
 
         with self._lock, closing(self._connect_ro()) as conn:
             master_row = conn.execute(
                 "SELECT master_risk_bps, auto_shift_enabled, ai_discretion_enabled, "
-                "ai_discretion_ceiling_bps, updated_at, updated_by "
+                "ai_discretion_ceiling_bps, live_high_risk_confirmed_ceiling_bps, "
+                "live_high_risk_confirmed_scope, live_high_risk_confirmed_at, "
+                "live_high_risk_confirmed_by, updated_at, updated_by "
                 "FROM dial_state WHERE scope_id = ?",
                 (self._scope_id,),
             ).fetchone()
@@ -1687,12 +1884,30 @@ class AggressionDialStore:
         master_bps = int(master_row["master_risk_bps"])
         ai_discretion_enabled = bool(int(master_row["ai_discretion_enabled"]))
         ai_discretion_ceiling = int(master_row["ai_discretion_ceiling_bps"])
+        conf_ceil_bps = int(master_row["live_high_risk_confirmed_ceiling_bps"] or 0)
+        conf_scope = str(master_row["live_high_risk_confirmed_scope"] or "")
+        conf_at = str(master_row["live_high_risk_confirmed_at"] or "")
+        eff_master_base, eff_master_ai, eff_master_ceil, _ = resolve_live_effective_caps(
+            master_bps,
+            ai_discretion_enabled,
+            ai_discretion_ceiling,
+            live_mode=live_ok,
+            confirmed_ceiling_bps=conf_ceil_bps,
+            confirmed_scope=conf_scope,
+            scope_id=self._scope_id,
+            confirmed_at=conf_at,
+        )
+        live_confirmed_flag = bool(
+            conf_scope == self._scope_id
+            and bool(conf_at.strip())
+            and HIGH_RISK_MIN_BPS <= conf_ceil_bps <= MAX_RISK_BPS
+        )
         master_capital = self._tier_capitals.get("TIER_1_CURRENT", REFERENCE_CAPITAL_USD)
         master_effective = resolve_effective_params(
-            master_bps,
+            eff_master_base,
             master_capital,
-            ai_discretion_enabled=ai_discretion_enabled,
-            ai_discretion_ceiling_bps=ai_discretion_ceiling,
+            ai_discretion_enabled=eff_master_ai,
+            ai_discretion_ceiling_bps=eff_master_ceil,
             regime=norm_regime,
             consecutive_losses=losses,
             drawdown_pct=dd,
@@ -1735,11 +1950,21 @@ class AggressionDialStore:
                     t_dd = _validate_decimal(t_ctx["drawdown_pct"], "drawdown_pct", non_negative=True)
                 if "valve_score" in t_ctx and t_ctx["valve_score"] is not None:
                     t_vs = _validate_valve_score(t_ctx["valve_score"])
-            t_effective = resolve_effective_params(
+            eff_t_base, eff_t_ai, eff_t_ceil, _ = resolve_live_effective_caps(
                 t_bps,
+                t_ai_disc,
+                ai_discretion_ceiling,
+                live_mode=live_ok,
+                confirmed_ceiling_bps=conf_ceil_bps,
+                confirmed_scope=conf_scope,
+                scope_id=self._scope_id,
+                confirmed_at=conf_at,
+            )
+            t_effective = resolve_effective_params(
+                eff_t_base,
                 t_cap,
-                ai_discretion_enabled=t_ai_disc,
-                ai_discretion_ceiling_bps=ai_discretion_ceiling,
+                ai_discretion_enabled=eff_t_ai,
+                ai_discretion_ceiling_bps=eff_t_ceil,
                 regime=t_reg,
                 consecutive_losses=t_losses,
                 drawdown_pct=t_dd,
@@ -1803,6 +2028,10 @@ class AggressionDialStore:
             "css_class": master_effective["css_class"],
             "ai_discretion_enabled": ai_discretion_enabled,
             "ai_discretion_ceiling_bps": ai_discretion_ceiling,
+            "live_high_risk_confirmed": live_confirmed_flag,
+            "live_high_risk_confirmed_ceiling_bps": conf_ceil_bps if live_confirmed_flag else 0,
+            "live_high_risk_confirmed_scope": conf_scope if live_confirmed_flag else "",
+            "live_high_risk_confirmed_at": conf_at if live_confirmed_flag else "",
             "ai_discretion_reason": master_effective["ai_discretion_reason"],
             "auto_shift_enabled": ai_discretion_enabled,
             "master": {

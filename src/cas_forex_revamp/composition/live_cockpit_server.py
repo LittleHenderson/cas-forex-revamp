@@ -114,6 +114,18 @@ class _EpochGuardedOfframpClient:
         self._epoch_guard()
         return self._inner.withdraw_usd_to_linked_bank_ach(*args, **kwargs)
 
+    def get_conversion_status(self, *args: Any, **kwargs: Any) -> Any:
+        self._epoch_guard()
+        out = self._inner.get_conversion_status(*args, **kwargs)
+        self._epoch_guard()
+        return out
+
+    def get_withdrawal_status(self, *args: Any, **kwargs: Any) -> Any:
+        self._epoch_guard()
+        out = self._inner.get_withdrawal_status(*args, **kwargs)
+        self._epoch_guard()
+        return out
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
@@ -1874,6 +1886,14 @@ class LoopbackCockpitServer:
         token_file: str | Path | None = None,
         public_origin: str | None = None,
         withdrawal_provider_verifier: Callable[[str, str], Mapping[str, Any]] | None = None,
+        treasury_history_checker: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+        treasury_coinbase_client_factory: Callable[[], Any] | None = None,
+        treasury_kraken_client_factory: Callable[[], Any] | None = None,
+        device_explainer_max_calls_per_day: int = 12,
+        device_explainer_max_daily_spend_usd: Decimal | str = Decimal("0.25"),
+        device_explainer_rate_limit_per_minute: int = 6,
+        device_explainer_max_concurrent: int = 1,
+        device_sse_max_total: int = 2,
         max_ordinary_connections: int = 16,
         max_emergency_connections: int = 4,
         header_deadline_seconds: float = 3.0,
@@ -1965,6 +1985,14 @@ class LoopbackCockpitServer:
         self._sse_version = 0
         self._last_routing_error: str | None = None
         self._withdrawal_provider_verifier = withdrawal_provider_verifier
+        self._treasury_history_checker = treasury_history_checker
+        self._treasury_coinbase_client_factory = treasury_coinbase_client_factory
+        self._treasury_kraken_client_factory = treasury_kraken_client_factory
+        self._device_explainer_max_calls_per_day = max(1, int(device_explainer_max_calls_per_day))
+        self._device_explainer_max_daily_spend_usd = Decimal(str(device_explainer_max_daily_spend_usd))
+        self._device_explainer_rate_limit_per_minute = max(1, int(device_explainer_rate_limit_per_minute))
+        self._device_explainer_max_concurrent = max(1, int(device_explainer_max_concurrent))
+        self._device_sse_max_total = max(1, min(3, int(device_sse_max_total)))
         self._max_ordinary_connections = max(1, int(max_ordinary_connections))
         self._max_emergency_connections = max(1, int(max_emergency_connections))
         eff_deadline = header_deadline_seconds if pre_auth_timeout_seconds is None else pre_auth_timeout_seconds
@@ -2018,6 +2046,21 @@ class LoopbackCockpitServer:
         self._pre_auth_body_sem = threading.BoundedSemaphore(self._max_pre_auth_body_readers)
         self._emergency_sem = threading.BoundedSemaphore(self._max_emergency_connections)
         self._sse_sem = threading.BoundedSemaphore(4)
+        self._sse_slots_lock = threading.Lock()
+        self._sse_stream_seq = 0
+        self._sse_owner_streams: dict[int, tuple[threading.Event, socket.socket | None, float]] = {}
+        self._sse_device_streams: dict[str, tuple[int, threading.Event, socket.socket | None, float]] = {}
+        self._device_budget_lock = threading.Lock()
+        self._device_explainer_inflight: dict[str, int] = {}
+        self._device_explainer_gates: dict[str, Any] = {}
+        self._device_explainer_fallback_daily_counts: dict[tuple[str, str], int] = {}
+        self._device_explainer_rate_tracker = _BoundedPreAuthRateTracker(
+            per_principal_limit=self._device_explainer_rate_limit_per_minute,
+            global_limit=max(12, self._device_explainer_rate_limit_per_minute * 4),
+            window_seconds=60.0,
+            max_keys=64,
+        )
+        self._device_usage_stats: dict[str, dict[str, Any]] = {}
         self._sockets_lock = threading.Lock()
         self._active_sockets: set[socket.socket] = set()
         self._metrics_lock = threading.Lock()
@@ -2157,38 +2200,288 @@ class LoopbackCockpitServer:
                 "scope": SESSION_SCOPE_DEVICE_READ_EXPLAINER,
             }
 
+    def _close_device_sse_streams(self, target_shas: set[str] | None = None) -> int:
+        """Promptly terminate SSE streams owned by revoked device session(s) and release their slots (Finding 6)."""
+        to_close: list[tuple[threading.Event, socket.socket | None]] = []
+        with self._sse_slots_lock:
+            keys = (
+                [k for k in list(self._sse_device_streams.keys()) if k in target_shas]
+                if target_shas is not None
+                else list(self._sse_device_streams.keys())
+            )
+            for k in keys:
+                entry = self._sse_device_streams.pop(k, None)
+                if entry is not None:
+                    _, ev, sk, _ = entry
+                    to_close.append((ev, sk))
+        for ev, sk in to_close:
+            ev.set()
+            if sk is not None:
+                try:
+                    sk.shutdown(socket.SHUT_RDWR)
+                except OSError as exc_sd:
+                    _sd_err = type(exc_sd).__name__
+                try:
+                    sk.close()
+                except OSError as exc_cl:
+                    _cl_err = type(exc_cl).__name__
+        if to_close:
+            self.notify_stream_updated()
+        return len(to_close)
+
+    def _acquire_sse_slot(
+        self,
+        *,
+        auth_scope: str,
+        supplied_tok: str,
+        sock: socket.socket | None,
+    ) -> tuple[bool, int, str | None, threading.Event | None, str]:
+        """Partitioned principal-aware SSE slot admission (Finding 6).
+
+        - Owner streams have 4 reserved slots; if all 4 global slots are busy because of
+          device streams, the oldest device stream is preempted (never another owner stream).
+        - Each paired device is capped at 1 concurrent stream and at most _device_sse_max_total
+          across all devices, leaving reserved capacity for the owner at all times.
+        """
+        is_owner = auth_scope == SESSION_SCOPE_OWNER_FULL
+        dev_sha = None if is_owner else sha256(supplied_tok.encode("utf-8")).hexdigest()
+        now_m = self._mono()
+        preempted: tuple[threading.Event, socket.socket | None] | None = None
+        with self._sse_slots_lock:
+            if is_owner:
+                if len(self._sse_owner_streams) >= 4:
+                    return False, 0, None, None, "Owner SSE subscriber limit reached"
+                while (len(self._sse_owner_streams) + len(self._sse_device_streams)) >= 4 and self._sse_device_streams:
+                    oldest_dev = min(
+                        self._sse_device_streams,
+                        key=lambda k: self._sse_device_streams[k][3],
+                    )
+                    _, p_ev, p_sk, _ = self._sse_device_streams.pop(oldest_dev)
+                    preempted = (p_ev, p_sk)
+                self._sse_stream_seq += 1
+                sid = self._sse_stream_seq
+                ev = threading.Event()
+                self._sse_owner_streams[sid] = (ev, sock, now_m)
+            else:
+                if dev_sha is None:
+                    return False, 0, None, None, "Invalid device session"
+                if dev_sha in self._sse_device_streams:
+                    return False, 0, dev_sha, None, "Paired device already has an active SSE stream (max 1 per device)"
+                if len(self._sse_device_streams) >= self._device_sse_max_total:
+                    return False, 0, dev_sha, None, "Device SSE subscriber limit reached"
+                if (len(self._sse_owner_streams) + len(self._sse_device_streams)) >= 4:
+                    return False, 0, dev_sha, None, "SSE subscriber limit reached"
+                self._sse_stream_seq += 1
+                sid = self._sse_stream_seq
+                ev = threading.Event()
+                self._sse_device_streams[dev_sha] = (sid, ev, sock, now_m)
+        if preempted is not None:
+            p_ev, p_sk = preempted
+            p_ev.set()
+            if p_sk is not None:
+                try:
+                    p_sk.shutdown(socket.SHUT_RDWR)
+                except OSError as exc_psd:
+                    _psd_err = type(exc_psd).__name__
+                try:
+                    p_sk.close()
+                except OSError as exc_pcl:
+                    _pcl_err = type(exc_pcl).__name__
+            self.notify_stream_updated()
+        return True, sid, dev_sha, ev, ""
+
+    def _release_sse_slot(self, *, is_owner: bool, stream_id: int, dev_sha: str | None) -> None:
+        with self._sse_slots_lock:
+            if is_owner:
+                self._sse_owner_streams.pop(stream_id, None)
+            elif dev_sha is not None:
+                cur = self._sse_device_streams.get(dev_sha)
+                if cur is not None and cur[0] == stream_id:
+                    self._sse_device_streams.pop(dev_sha, None)
+
+    def _record_device_explainer_stat(self, dev_sha: str, field: str, route: str = "") -> None:
+        dev_id = dev_sha[:16]
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        with self._device_budget_lock:
+            st = self._device_usage_stats.get(dev_id)
+            if st is None:
+                st = {
+                    "device_id": dev_id,
+                    "calls_accepted": 0,
+                    "calls_rejected_rate": 0,
+                    "calls_rejected_concurrency": 0,
+                    "calls_rejected_budget": 0,
+                    "last_route": "",
+                    "last_seen_utc": now_iso,
+                }
+                self._device_usage_stats[dev_id] = st
+            st[field] = int(st.get(field, 0)) + 1
+            if route:
+                st["last_route"] = route
+            st["last_seen_utc"] = now_iso
+
+    def _acquire_device_explainer_guard(self, dev_sha: str, route: str) -> tuple[bool, str, str]:
+        """Enforce per-device concurrency and rate limits BEFORE any provider budget reservation (Finding 5)."""
+        now_m = self._mono()
+        with self._device_budget_lock:
+            cur_in = int(self._device_explainer_inflight.get(dev_sha, 0))
+            if cur_in >= self._device_explainer_max_concurrent:
+                allowed_conc = False
+            else:
+                self._device_explainer_inflight[dev_sha] = cur_in + 1
+                allowed_conc = True
+        if not allowed_conc:
+            self._record_device_explainer_stat(dev_sha, "calls_rejected_concurrency", route)
+            return False, "DEVICE_CONCURRENCY_LIMIT_EXCEEDED", "Device Explainer concurrency limit reached"
+        if not self._device_explainer_rate_tracker.try_consume(dev_sha, now_m):
+            with self._device_budget_lock:
+                cur_in = int(self._device_explainer_inflight.get(dev_sha, 1))
+                if cur_in <= 1:
+                    self._device_explainer_inflight.pop(dev_sha, None)
+                else:
+                    self._device_explainer_inflight[dev_sha] = cur_in - 1
+            self._record_device_explainer_stat(dev_sha, "calls_rejected_rate", route)
+            return False, "DEVICE_RATE_LIMIT_EXCEEDED", "Device Explainer rate limit exceeded"
+        return True, "", ""
+
+    def _release_device_explainer_guard(self, dev_sha: str) -> None:
+        with self._device_budget_lock:
+            cur_in = int(self._device_explainer_inflight.get(dev_sha, 0))
+            if cur_in <= 1:
+                self._device_explainer_inflight.pop(dev_sha, None)
+            else:
+                self._device_explainer_inflight[dev_sha] = cur_in - 1
+
+    def _get_device_explainer_gate(self, dev_sha: str) -> Any:
+        """Return an isolated budget gate for a paired device, never sharing autonomous trader capacity (Finding 5)."""
+        primary = self._model_gate
+        if primary is None:
+            return None
+        dev_id = dev_sha[:16]
+        with self._device_budget_lock:
+            cached = self._device_explainer_gates.get(dev_id)
+            if cached is not None:
+                return cached
+            create_part = getattr(primary, "create_partitioned_gate", None)
+            if callable(create_part):
+                p_scope = str(getattr(primary, "scope_id", "default"))
+                p_calls = int(getattr(primary, "max_calls_per_day", self._device_explainer_max_calls_per_day))
+                p_spend = Decimal(str(getattr(primary, "max_daily_spend_usd", self._device_explainer_max_daily_spend_usd)))
+                dev_calls = max(1, min(self._device_explainer_max_calls_per_day, p_calls))
+                dev_spend = min(self._device_explainer_max_daily_spend_usd, p_spend)
+                if dev_spend <= Decimal("0"):
+                    dev_spend = Decimal("0.01")
+                part_gate = create_part(
+                    scope_id=f"{p_scope}__dev_{dev_id}",
+                    max_calls_per_day=dev_calls,
+                    max_daily_spend_usd=dev_spend,
+                )
+                self._device_explainer_gates[dev_id] = part_gate
+                return part_gate
+            # Fallback isolated wrapper when a custom non-SQLite stub gate is supplied in tests
+            server_ref = self
+
+            class _IsolatedDeviceStubGate:
+                def authorize_auxiliary_call(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                    day_k = datetime.now(timezone.utc).date().isoformat()
+                    with server_ref._device_budget_lock:
+                        cnt = int(server_ref._device_explainer_fallback_daily_counts.get((dev_id, day_k), 0)) + 1
+                        if cnt > server_ref._device_explainer_max_calls_per_day:
+                            raise OperatorUnavailable(
+                                f"DEVICE_EXPLAINER_DAILY_CALL_CAP_EXCEEDED: {cnt} > {server_ref._device_explainer_max_calls_per_day}"
+                            )
+                        server_ref._device_explainer_fallback_daily_counts[(dev_id, day_k)] = cnt
+                    return {"admitted": True, "device_id": dev_id, "calls_today": cnt}
+
+                def admit_scout_call(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                    return self.authorize_auxiliary_call(*args, **kwargs)
+
+            stub_gate = _IsolatedDeviceStubGate()
+            self._device_explainer_gates[dev_id] = stub_gate
+            return stub_gate
+
+    def paired_device_usage_snapshot(self) -> list[dict[str, Any]]:
+        """Owner-facing per-device usage & SSE telemetry keyed by device_id digest prefix (never raw tokens)."""
+        with self._auth_lock:
+            now_m = self._mono()
+            self._prune_ephemeral_auth_unlocked(now_m)
+            active_shas = {k[:16]: rec.expires_at_iso for k, rec in self._device_sessions.items()}
+        with self._sse_slots_lock:
+            active_sse_ids = {k[:16] for k in self._sse_device_streams.keys()}
+        with self._device_budget_lock:
+            all_ids = sorted(set(active_shas.keys()) | set(self._device_usage_stats.keys()) | active_sse_ids)
+            out: list[dict[str, Any]] = []
+            for did in all_ids:
+                st = dict(self._device_usage_stats.get(did, {}))
+                out.append(
+                    {
+                        "device_id": did,
+                        "active": did in active_shas,
+                        "expires_at": active_shas.get(did),
+                        "sse_connected": did in active_sse_ids,
+                        "calls_accepted": int(st.get("calls_accepted", 0)),
+                        "calls_rejected_rate": int(st.get("calls_rejected_rate", 0)),
+                        "calls_rejected_concurrency": int(st.get("calls_rejected_concurrency", 0)),
+                        "calls_rejected_budget": int(st.get("calls_rejected_budget", 0)),
+                        "last_route": str(st.get("last_route", "")),
+                        "last_seen_utc": str(st.get("last_seen_utc", "")),
+                    }
+                )
+            return out
+
     def revoke_pairing(
         self,
         *,
         pair_code: str | None = None,
+        device_id: str | None = None,
         revoke_sessions: bool = True,
         exclude_sock: socket.socket | None = None,
     ) -> dict[str, Any]:
-        """Immediately revoke active pairing code(s) and optionally paired device sessions."""
-        close_socks = False
+        """Immediately revoke active pairing code(s) and optionally all or a targeted paired device session."""
+        close_all_socks = False
+        revoked_device_shas: set[str] = set()
+        clean_dev_id = str(device_id).strip().lower() if isinstance(device_id, str) and device_id.strip() else None
         with self._auth_cond:
             now_m = self._mono()
             self._prune_ephemeral_auth_unlocked(now_m)
-            if pair_code is not None and str(pair_code).strip():
-                target_sha = sha256(str(pair_code).strip().encode("utf-8")).hexdigest()
-                revoked_codes = 1 if self._pairing_codes.pop(target_sha, None) is not None else 0
+            if clean_dev_id is not None:
+                revoked_codes = 0
+                matched_shas = [
+                    k_sha
+                    for k_sha in list(self._device_sessions.keys())
+                    if k_sha == clean_dev_id or k_sha.startswith(clean_dev_id)
+                ]
+                for k_sha in matched_shas:
+                    self._device_sessions.pop(k_sha, None)
+                    revoked_device_shas.add(k_sha)
+                revoked_sessions = len(matched_shas)
             else:
-                revoked_codes = len(self._pairing_codes)
-                self._pairing_codes.clear()
-            revoked_sessions = 0
-            if revoke_sessions:
-                revoked_sessions = len(self._device_sessions)
-                if revoked_sessions > 0:
-                    close_socks = True
-                self._device_sessions.clear()
+                if pair_code is not None and str(pair_code).strip():
+                    target_sha = sha256(str(pair_code).strip().encode("utf-8")).hexdigest()
+                    revoked_codes = 1 if self._pairing_codes.pop(target_sha, None) is not None else 0
+                else:
+                    revoked_codes = len(self._pairing_codes)
+                    self._pairing_codes.clear()
+                revoked_sessions = 0
+                if revoke_sessions:
+                    revoked_device_shas = set(self._device_sessions.keys())
+                    revoked_sessions = len(revoked_device_shas)
+                    if revoked_sessions > 0:
+                        close_all_socks = True
+                    self._device_sessions.clear()
             self._auth_cond.notify_all()
+        closed_sse = 0
+        if revoked_device_shas:
+            closed_sse = self._close_device_sse_streams(revoked_device_shas)
         self.notify_stream_updated()
-        if close_socks:
+        if close_all_socks:
             self._close_active_sockets(exclude_sock=exclude_sock)
         return {
             "ok": True,
             "revoked_codes": int(revoked_codes),
             "revoked_sessions": int(revoked_sessions),
+            "closed_device_sse_streams": int(closed_sse),
+            "revoked_device_ids": sorted(s[:16] for s in revoked_device_shas),
         }
 
     def exchange_pairing_code(
@@ -2674,6 +2967,7 @@ class LoopbackCockpitServer:
                 }
             except Exception as exc:
                 self._last_routing_error = type(exc).__name__
+        payload["paired_device_usage"] = self.paired_device_usage_snapshot()
         return assert_safe_ai_catalog_payload(payload)
 
     def _read_stream_payload(self) -> dict[str, Any] | None:
@@ -2805,6 +3099,7 @@ class LoopbackCockpitServer:
                 valve_score=vs_dec,
                 owner_controls_allowed=bool(owner_controls_allowed),
                 tier_contexts=tier_contexts,
+                live_mode=(execution_mode == "LIVE"),
             )
         )
         doc["live_mode"] = execution_mode == "LIVE"
@@ -3762,8 +4057,15 @@ class LoopbackCockpitServer:
                             self._write_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Index stream unavailable"})
                         return
                     if route == "/api/market-events":
-                        if not outer._sse_sem.acquire(blocking=False):
-                            self._write_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "SSE subscriber limit reached"})
+                        sse_is_owner = auth_scope == SESSION_SCOPE_OWNER_FULL
+                        cur_sse_sock = _unwrap_socket(self.connection)
+                        ok_sse, sse_sid, sse_dev_sha, sse_cancel_ev, sse_err_msg = outer._acquire_sse_slot(
+                            auth_scope=auth_scope,
+                            supplied_tok=supplied_tok,
+                            sock=cur_sse_sock,
+                        )
+                        if not ok_sse or sse_cancel_ev is None:
+                            self._write_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": sse_err_msg or "SSE subscriber limit reached"})
                             return
                         outer._worker_sem.release()
                         reacquire_worker = True
@@ -3794,22 +4096,22 @@ class LoopbackCockpitServer:
                             outer._record_sse_client(1)
                             sse_client_recorded = True
                             try:
-                                while not outer._stop_event.is_set():
+                                while not outer._stop_event.is_set() and not sse_cancel_ev.is_set():
                                     if not outer._verify_commit_epoch(supplied_tok, initial_epoch, allow_device_scope=True):
                                         break
                                     if last_emit_mono > 0.0:
                                         since_emit = time.monotonic() - last_emit_mono
                                         if since_emit < 0.25:
-                                            outer._stop_event.wait(0.25 - since_emit)
-                                            if outer._stop_event.is_set() or not outer._verify_commit_epoch(
+                                            sse_cancel_ev.wait(0.25 - since_emit)
+                                            if outer._stop_event.is_set() or sse_cancel_ev.is_set() or not outer._verify_commit_epoch(
                                                 supplied_tok, initial_epoch, allow_device_scope=True
                                             ):
                                                 break
                                     with outer._sse_cond:
-                                        if outer._sse_version == seen_ver:
+                                        if outer._sse_version == seen_ver and not sse_cancel_ev.is_set():
                                             outer._sse_cond.wait(timeout=1.5)
                                         cur_ver = outer._sse_version
-                                    if outer._stop_event.is_set() or not outer._verify_commit_epoch(
+                                    if outer._stop_event.is_set() or sse_cancel_ev.is_set() or not outer._verify_commit_epoch(
                                         supplied_tok, initial_epoch, allow_device_scope=True
                                     ):
                                         break
@@ -4032,7 +4334,11 @@ class LoopbackCockpitServer:
                         finally:
                             if sse_client_recorded:
                                 outer._record_sse_client(-1)
-                            outer._sse_sem.release()
+                            outer._release_sse_slot(
+                                is_owner=sse_is_owner,
+                                stream_id=sse_sid,
+                                dev_sha=sse_dev_sha,
+                            )
                             if reacquire_worker:
                                 outer._worker_sem.acquire(blocking=True)
                         return
@@ -4187,11 +4493,15 @@ class LoopbackCockpitServer:
                         raw_pc = body_opt.get("pair_code")
                         if raw_pc is not None and not isinstance(raw_pc, str):
                             raise ContractError("pair_code must be a string or null")
+                        raw_did = body_opt.get("device_id")
+                        if raw_did is not None and not isinstance(raw_did, str):
+                            raise ContractError("device_id must be a string or null")
                         rev_sess = bool(body_opt.get("revoke_sessions", True))
                         cur_sock = self.connection if isinstance(self.connection, socket.socket) else None
                         with outer._commit_lease(supplied_tok, auth_epoch):
                             rev_res = outer.revoke_pairing(
                                 pair_code=raw_pc,
+                                device_id=raw_did,
                                 revoke_sessions=rev_sess,
                                 exclude_sock=cur_sock,
                             )
@@ -4367,6 +4677,7 @@ class LoopbackCockpitServer:
 
                         with outer._commit_lease(supplied_tok, auth_epoch):
                             if raw_action == "SET_MASTER_RISK_BPS":
+                                cur_snap = outer._aggression_dial.snapshot()
                                 bps_val = (
                                     body["master_risk_bps"]
                                     if "master_risk_bps" in body
@@ -4382,14 +4693,24 @@ class LoopbackCockpitServer:
                                     if "ai_discretion_ceiling_bps" in body
                                     else body.get("ceiling_bps")
                                 )
-                                need_hr = (
-                                    (isinstance(bps_val, int) and type(bps_val) is not bool and bps_val >= HIGH_RISK_MIN_BPS)
-                                    or (isinstance(ceil_val, int) and type(ceil_val) is not bool and ceil_val >= HIGH_RISK_MIN_BPS)
+                                eff_ai_disc = (
+                                    bool(cur_snap["ai_discretion_enabled"])
+                                    if ai_disc is None
+                                    else bool(ai_disc)
                                 )
+                                eff_ceil = (
+                                    int(cur_snap["ai_discretion_ceiling_bps"])
+                                    if ceil_val is None
+                                    else ceil_val
+                                )
+                                bps_hi = isinstance(bps_val, int) and type(bps_val) is not bool and bps_val >= HIGH_RISK_MIN_BPS
+                                ceil_hi = eff_ai_disc and isinstance(eff_ceil, int) and type(eff_ceil) is not bool and eff_ceil >= HIGH_RISK_MIN_BPS
+                                need_hr = bps_hi or ceil_hi
+                                bound_ceil = eff_ceil if ceil_hi else ceil_val
                                 eff_hrc = _enforce_bound_live_dial_confirm(
                                     "SET_MASTER_RISK_BPS",
                                     target_bps=bps_val,
-                                    ai_ceiling_bps=ceil_val,
+                                    ai_ceiling_bps=bound_ceil,
                                     requires_confirm=need_hr,
                                 )
                                 outer._aggression_dial.set_master_risk_bps(
@@ -4402,6 +4723,7 @@ class LoopbackCockpitServer:
                                     actor=actor_str,
                                 )
                             elif raw_action in ("SET_AI_DISCRETION", "TOGGLE_AI_DISCRETION"):
+                                cur_snap = outer._aggression_dial.snapshot()
                                 if "ai_discretion_enabled" in body:
                                     en_val = body["ai_discretion_enabled"]
                                 elif "enabled" in body:
@@ -4409,17 +4731,23 @@ class LoopbackCockpitServer:
                                 elif "auto_shift_enabled" in body:
                                     en_val = body["auto_shift_enabled"]
                                 else:
-                                    cur_snap = outer._aggression_dial.snapshot()
                                     en_val = not bool(cur_snap["ai_discretion_enabled"])
                                 ceil_val = (
                                     body["ai_discretion_ceiling_bps"]
                                     if "ai_discretion_ceiling_bps" in body
                                     else body.get("ceiling_bps")
                                 )
-                                need_hr = isinstance(ceil_val, int) and type(ceil_val) is not bool and ceil_val >= HIGH_RISK_MIN_BPS
+                                eff_ceil = (
+                                    int(cur_snap["ai_discretion_ceiling_bps"])
+                                    if ceil_val is None
+                                    else ceil_val
+                                )
+                                cur_master_bps = int(cur_snap["master_risk_bps"])
+                                ceil_hi = bool(en_val) and isinstance(eff_ceil, int) and type(eff_ceil) is not bool and eff_ceil >= HIGH_RISK_MIN_BPS
+                                need_hr = ceil_hi or (bool(en_val) and cur_master_bps >= HIGH_RISK_MIN_BPS)
                                 eff_hrc = _enforce_bound_live_dial_confirm(
                                     "SET_AI_DISCRETION",
-                                    ai_ceiling_bps=ceil_val,
+                                    ai_ceiling_bps=eff_ceil if ceil_hi else ceil_val,
                                     requires_confirm=need_hr,
                                 )
                                 outer._aggression_dial.set_ai_discretion(
@@ -4431,6 +4759,7 @@ class LoopbackCockpitServer:
                                     actor=actor_str,
                                 )
                             elif raw_action == "SET_AI_DISCRETION_CEILING":
+                                cur_snap = outer._aggression_dial.snapshot()
                                 ceil_val = (
                                     body["ai_discretion_ceiling_bps"]
                                     if "ai_discretion_ceiling_bps" in body
@@ -4443,8 +4772,8 @@ class LoopbackCockpitServer:
                                 elif "enabled" in body:
                                     en_cur = body["enabled"]
                                 else:
-                                    en_cur = bool(outer._aggression_dial.snapshot()["ai_discretion_enabled"])
-                                need_hr = isinstance(ceil_val, int) and type(ceil_val) is not bool and ceil_val >= HIGH_RISK_MIN_BPS
+                                    en_cur = bool(cur_snap["ai_discretion_enabled"])
+                                need_hr = bool(en_cur) and isinstance(ceil_val, int) and type(ceil_val) is not bool and ceil_val >= HIGH_RISK_MIN_BPS
                                 eff_hrc = _enforce_bound_live_dial_confirm(
                                     "SET_AI_DISCRETION_CEILING",
                                     ai_ceiling_bps=ceil_val,
@@ -4459,13 +4788,21 @@ class LoopbackCockpitServer:
                                     actor=actor_str,
                                 )
                             elif raw_action == "SET_TIER_RISK_BPS":
+                                cur_snap = outer._aggression_dial.snapshot()
                                 tid_raw = body.get("tier_id")
                                 t_bps_raw = body.get("risk_bps")
-                                need_hr = isinstance(t_bps_raw, int) and type(t_bps_raw) is not bool and t_bps_raw >= HIGH_RISK_MIN_BPS
+                                t_map = cur_snap.get("tiers_by_id") or {}
+                                t_cur = t_map.get(str(tid_raw or "")) or {}
+                                tier_ai_en = bool(t_cur.get("ai_discretion_enabled", cur_snap["ai_discretion_enabled"]))
+                                cur_ceil = int(cur_snap["ai_discretion_ceiling_bps"])
+                                bps_hi = isinstance(t_bps_raw, int) and type(t_bps_raw) is not bool and t_bps_raw >= HIGH_RISK_MIN_BPS
+                                ceil_hi = tier_ai_en and cur_ceil >= HIGH_RISK_MIN_BPS
+                                need_hr = bps_hi or ceil_hi
                                 eff_hrc = _enforce_bound_live_dial_confirm(
                                     "SET_TIER_RISK_BPS",
                                     tier_id=None if tid_raw is None else str(tid_raw),
                                     target_bps=t_bps_raw,
+                                    ai_ceiling_bps=cur_ceil if ceil_hi else None,
                                     requires_confirm=need_hr,
                                 )
                                 outer._aggression_dial.set_tier_risk_bps(
@@ -4539,15 +4876,19 @@ class LoopbackCockpitServer:
                                     preset_val = "STAGGER_SAFE_TO_EXTREME"
                                 else:
                                     preset_val = body.get("preset")
-                                cur_master = int(outer._aggression_dial.snapshot()["master_risk_bps"])
+                                cur_snap = outer._aggression_dial.snapshot()
+                                cur_master = int(cur_snap["master_risk_bps"])
+                                cur_ai_en = bool(cur_snap["ai_discretion_enabled"])
+                                cur_ceil = int(cur_snap["ai_discretion_ceiling_bps"])
                                 p_up = str(preset_val or "").strip().upper()
-                                need_hr = (
-                                    p_up == "STAGGER_SAFE_TO_EXTREME"
-                                    or (p_up in ("SYNC_MASTER", "SYNC_ALL_TO_MASTER") and cur_master >= HIGH_RISK_MIN_BPS)
+                                sync_hi = p_up in ("SYNC_MASTER", "SYNC_ALL_TO_MASTER") and (
+                                    cur_master >= HIGH_RISK_MIN_BPS or (cur_ai_en and cur_ceil >= HIGH_RISK_MIN_BPS)
                                 )
+                                need_hr = p_up in ("STAGGER_SAFE_TO_EXTREME", "STAGGER_SAFE_TO_HIGH") or sync_hi
                                 eff_hrc = _enforce_bound_live_dial_confirm(
                                     "APPLY_TIER_PRESET",
                                     preset=preset_val,
+                                    ai_ceiling_bps=cur_ceil if (sync_hi and cur_ai_en and cur_ceil >= HIGH_RISK_MIN_BPS) else None,
                                     requires_confirm=need_hr,
                                 )
                                 outer._aggression_dial.apply_tier_preset(
@@ -5401,13 +5742,14 @@ class LoopbackCockpitServer:
                             return
                         if type(body) is not dict or "action" not in body:
                             raise ContractError("action field required")
-                        if outer._owner_recovery is None:
-                            raise ContractError("OWNER_RECOVERY_VERIFIER_NOT_CONFIGURED")
                         act = str(body["action"]).strip().upper()
                         from decimal import Decimal as _Dec
                         req_id = str(body.get("owner_request_id") or "treasury-op-1")
                         reason = str(body.get("reason") or "Owner treasury disbursement")
                         rec_tok = body.get("recovery_token") or body.get("owner_authorization")
+                        if act in ("REQUEST_BROKER_2FA_WITHDRAWAL", "CONFIRM_BROKER_2FA_WITHDRAWAL", "EXECUTE_OFFRAMP_ACH"):
+                            if outer._owner_recovery is None:
+                                raise ContractError("OWNER_RECOVERY_VERIFIER_NOT_CONFIGURED")
                         if act == "REQUEST_BROKER_2FA_WITHDRAWAL":
                             dest_lbl = str(body.get("destination_bank_label") or body.get("destination_bank_id") or "OWNER_LINKED_BANK")
                             with outer._commit_lease(supplied_tok, auth_epoch):
@@ -5487,6 +5829,97 @@ class LoopbackCockpitServer:
                                 if "epoch_guard" in inspect.signature(ach_fn).parameters:
                                     ach_kwargs["epoch_guard"] = _epoch_guard_ach
                                 res = ach_fn(**ach_kwargs)
+                        elif act in (
+                            "RECONCILE_CONVERSION",
+                            "RECONCILE_USD_CONVERSION",
+                            "RECONCILE_WITHDRAWAL",
+                            "RECONCILE_ACH_WITHDRAWAL",
+                        ):
+                            from cas_forex_revamp.treasury.profit_sweep import (
+                                CoinbaseOfframpClient,
+                                KrakenOfframpClient,
+                                OfframpSecurityError,
+                            )
+
+                            tid_rec = str(body.get("transfer_id") or "").strip()
+                            if not tid_rec:
+                                raise ContractError("transfer_id field required for treasury reconciliation")
+
+                            def _epoch_guard_rec() -> None:
+                                outer._assert_epoch_active(supplied_tok, auth_epoch)
+
+                            # Determine persisted rail strictly from vault snapshot (never request-supplied URL/rail)
+                            v_snap_pre = outer._profit_vault.snapshot()
+                            persisted_rail = ""
+                            for tr_item in v_snap_pre.get("recent_transfers") or []:
+                                if isinstance(tr_item, Mapping) and str(tr_item.get("transfer_id") or "") == tid_rec:
+                                    persisted_rail = str(tr_item.get("rail") or "").strip().upper()
+                                    break
+
+                            raw_hc = outer._treasury_history_checker
+                            guarded_hc: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None
+                            if raw_hc is not None:
+                                def _guarded_hc(q_ctx: Mapping[str, Any]) -> Mapping[str, Any]:
+                                    _epoch_guard_rec()
+                                    ev_out = raw_hc(q_ctx)
+                                    _epoch_guard_rec()
+                                    return ev_out
+                                guarded_hc = _guarded_hc
+
+                            cb_rec: Any = None
+                            krk_rec: Any = None
+                            if guarded_hc is None:
+                                if persisted_rail == "COINBASE_ACH" or not persisted_rail:
+                                    raw_cb_r = (
+                                        outer._treasury_coinbase_client_factory()
+                                        if callable(outer._treasury_coinbase_client_factory)
+                                        else CoinbaseOfframpClient.from_environ(os.environ)
+                                    )
+                                    if raw_cb_r is not None:
+                                        cb_rec = _EpochGuardedOfframpClient(raw_cb_r, _epoch_guard_rec)
+                                if persisted_rail == "KRAKEN_ACH" or not persisted_rail:
+                                    raw_krk_r = (
+                                        outer._treasury_kraken_client_factory()
+                                        if callable(outer._treasury_kraken_client_factory)
+                                        else KrakenOfframpClient.from_environ(os.environ)
+                                    )
+                                    if raw_krk_r is not None:
+                                        krk_rec = _EpochGuardedOfframpClient(raw_krk_r, _epoch_guard_rec)
+
+                            with outer._commit_lease(supplied_tok, auth_epoch, hold_lock=False):
+                                _epoch_guard_rec()
+                                is_conv_rec = act in ("RECONCILE_CONVERSION", "RECONCILE_USD_CONVERSION")
+                                rec_fn = (
+                                    outer._profit_vault.reconcile_conversion_outcome
+                                    if is_conv_rec
+                                    else outer._profit_vault.reconcile_withdrawal_outcome
+                                )
+                                rec_kw: dict[str, Any] = {
+                                    "transfer_id": tid_rec,
+                                    "coinbase_client": cb_rec,
+                                    "kraken_client": krk_rec,
+                                    "exchange_history_checker": guarded_hc,
+                                    "owner_request_id": req_id,
+                                }
+                                if "epoch_guard" in inspect.signature(rec_fn).parameters:
+                                    rec_kw["epoch_guard"] = _epoch_guard_rec
+                                try:
+                                    res = rec_fn(**rec_kw)
+                                except OfframpSecurityError as exc_unres:
+                                    outer.notify_stream_updated()
+                                    self._write_json(
+                                        HTTPStatus.CONFLICT,
+                                        assert_safe_ai_catalog_payload(
+                                            {
+                                                "transfer_id": tid_rec,
+                                                "reconciliation_outcome": "UNRESOLVED",
+                                                "frozen": True,
+                                                "error": str(exc_unres),
+                                                "vault": outer._profit_vault.snapshot(),
+                                            }
+                                        ),
+                                    )
+                                    return
                         else:
                             raise ContractError(f"unsupported treasury action {act!r}")
                         outer.notify_stream_updated()
@@ -5734,48 +6167,77 @@ class LoopbackCockpitServer:
 
                             safe_ctx = assert_safe_ai_catalog_payload(ctx_summary)
                             _epoch_guard_ask()
-                            from cas_forex_revamp.operator.frontier_backends import DurableModelExecutionGate as _DMEG
-                            ask_fn = outer._ai_model_registry.answer_explainer_question
-                            ask_params = inspect.signature(ask_fn).parameters
-                            has_ask_ep = "epoch_guard" in ask_params
-                            guarded_ask_gate = (
-                                None
-                                if outer._model_gate is None
-                                else (
-                                    outer._model_gate
-                                    if (has_ask_ep and isinstance(outer._model_gate, _DMEG))
-                                    else _EpochGuardedModelGate(outer._model_gate, _epoch_guard_ask)
+                            ask_is_device = auth_scope != SESSION_SCOPE_OWNER_FULL
+                            ask_dev_sha = sha256(supplied_tok.encode("utf-8")).hexdigest() if ask_is_device else None
+                            if ask_is_device and ask_dev_sha is not None:
+                                ok_dg, dg_code, dg_msg = outer._acquire_device_explainer_guard(ask_dev_sha, "/api/explainer-ask")
+                                if not ok_dg:
+                                    self._write_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": dg_msg, "code": dg_code})
+                                    return
+                            try:
+                                from cas_forex_revamp.operator.frontier_backends import DurableModelExecutionGate as _DMEG
+                                ask_fn = outer._ai_model_registry.answer_explainer_question
+                                ask_params = inspect.signature(ask_fn).parameters
+                                has_ask_ep = "epoch_guard" in ask_params
+                                active_ask_gate = (
+                                    outer._get_device_explainer_gate(ask_dev_sha)
+                                    if (ask_is_device and ask_dev_sha is not None)
+                                    else outer._model_gate
                                 )
-                            )
-                            if "execution_gate" in ask_params:
-                                ask_kw: dict[str, Any] = {
-                                    "question": raw_q,
-                                    "context_summary": safe_ctx,
-                                    "audio_base64": raw_audio,
-                                    "audio_mime_type": raw_mime,
-                                    "execution_gate": guarded_ask_gate,
-                                }
-                                if has_ask_ep:
-                                    ask_kw["epoch_guard"] = _epoch_guard_ask
-                                ans_doc = ask_fn(**ask_kw)
-                            else:
-                                est_audio_bytes = (len(raw_audio.strip()) * 3) // 4 if isinstance(raw_audio, str) and has_audio else 0
-                                est_input_bytes = len(raw_q.encode("utf-8")) + len(json.dumps(safe_ctx).encode("utf-8"))
-                                exp_model = str(getattr(outer._ai_model_registry, "_explainer_model_slug", "gemini-4-neon"))
-                                outer._authorize_auxiliary_gate_fallback(
-                                    route_kind="transcription" if has_audio else "explainer",
-                                    model_id=exp_model,
-                                    max_output_tokens=1024,
-                                    input_bytes=est_input_bytes,
-                                    audio_bytes=est_audio_bytes,
+                                guarded_ask_gate = (
+                                    None
+                                    if active_ask_gate is None
+                                    else (
+                                        active_ask_gate
+                                        if (has_ask_ep and isinstance(active_ask_gate, _DMEG))
+                                        else _EpochGuardedModelGate(active_ask_gate, _epoch_guard_ask)
+                                    )
                                 )
-                                _epoch_guard_ask()
-                                ans_doc = ask_fn(
-                                    question=raw_q,
-                                    context_summary=safe_ctx,
-                                    audio_base64=raw_audio,
-                                    audio_mime_type=raw_mime,
-                                )
+                                if "execution_gate" in ask_params:
+                                    ask_kw: dict[str, Any] = {
+                                        "question": raw_q,
+                                        "context_summary": safe_ctx,
+                                        "audio_base64": raw_audio,
+                                        "audio_mime_type": raw_mime,
+                                        "execution_gate": guarded_ask_gate,
+                                    }
+                                    if has_ask_ep:
+                                        ask_kw["epoch_guard"] = _epoch_guard_ask
+                                    ans_doc = ask_fn(**ask_kw)
+                                else:
+                                    est_audio_bytes = (len(raw_audio.strip()) * 3) // 4 if isinstance(raw_audio, str) and has_audio else 0
+                                    est_input_bytes = len(raw_q.encode("utf-8")) + len(json.dumps(safe_ctx).encode("utf-8"))
+                                    exp_model = str(getattr(outer._ai_model_registry, "_explainer_model_slug", "gemini-4-neon"))
+                                    if active_ask_gate is not None:
+                                        auth_aux = getattr(active_ask_gate, "authorize_auxiliary_call", None)
+                                        if callable(auth_aux):
+                                            auth_aux(
+                                                route_kind="transcription" if has_audio else "explainer",
+                                                model_id=exp_model,
+                                                max_output_tokens=1024,
+                                                input_bytes=est_input_bytes,
+                                                audio_bytes=est_audio_bytes,
+                                            )
+                                        else:
+                                            admit_sc = getattr(active_ask_gate, "admit_scout_call", None)
+                                            if callable(admit_sc):
+                                                admit_sc(model_id=exp_model, request_id=f"explainer-{secrets.token_hex(8)}")
+                                    _epoch_guard_ask()
+                                    ans_doc = ask_fn(
+                                        question=raw_q,
+                                        context_summary=safe_ctx,
+                                        audio_base64=raw_audio,
+                                        audio_mime_type=raw_mime,
+                                    )
+                                if ask_is_device and ask_dev_sha is not None:
+                                    outer._record_device_explainer_stat(ask_dev_sha, "calls_accepted", "/api/explainer-ask")
+                            except OperatorUnavailable:
+                                if ask_is_device and ask_dev_sha is not None:
+                                    outer._record_device_explainer_stat(ask_dev_sha, "calls_rejected_budget", "/api/explainer-ask")
+                                raise
+                            finally:
+                                if ask_is_device and ask_dev_sha is not None:
+                                    outer._release_device_explainer_guard(ask_dev_sha)
                         self._write_json(HTTPStatus.OK, ans_doc)
                     except _SessionRevokedError:
                         self._reject_unauthorized()
@@ -5813,42 +6275,71 @@ class LoopbackCockpitServer:
                                     outer._assert_epoch_active(supplied_tok, auth_epoch, allow_device_scope=True)
 
                                 _epoch_guard_tts()
-                                from cas_forex_revamp.operator.frontier_backends import DurableModelExecutionGate as _DMEG
-                                tts_fn = outer._ai_model_registry.synthesize_explainer_speech
-                                tts_params = inspect.signature(tts_fn).parameters
-                                has_tts_ep = "epoch_guard" in tts_params
-                                guarded_tts_gate = (
-                                    None
-                                    if outer._model_gate is None
-                                    else (
-                                        outer._model_gate
-                                        if (has_tts_ep and isinstance(outer._model_gate, _DMEG))
-                                        else _EpochGuardedModelGate(outer._model_gate, _epoch_guard_tts)
+                                tts_is_device = auth_scope != SESSION_SCOPE_OWNER_FULL
+                                tts_dev_sha = sha256(supplied_tok.encode("utf-8")).hexdigest() if tts_is_device else None
+                                if tts_is_device and tts_dev_sha is not None:
+                                    ok_dg, dg_code, dg_msg = outer._acquire_device_explainer_guard(tts_dev_sha, "/api/explainer-tts")
+                                    if not ok_dg:
+                                        self._write_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": dg_msg, "code": dg_code})
+                                        return
+                                try:
+                                    from cas_forex_revamp.operator.frontier_backends import DurableModelExecutionGate as _DMEG
+                                    tts_fn = outer._ai_model_registry.synthesize_explainer_speech
+                                    tts_params = inspect.signature(tts_fn).parameters
+                                    has_tts_ep = "epoch_guard" in tts_params
+                                    active_tts_gate = (
+                                        outer._get_device_explainer_gate(tts_dev_sha)
+                                        if (tts_is_device and tts_dev_sha is not None)
+                                        else outer._model_gate
                                     )
-                                )
-                                if "execution_gate" in tts_params:
-                                    tts_kw: dict[str, Any] = {
-                                        "voice_name": clean_voice,
-                                        "execution_gate": guarded_tts_gate,
-                                    }
-                                    if has_tts_ep:
-                                        tts_kw["epoch_guard"] = _epoch_guard_tts
-                                    tts_doc = tts_fn(body["text"], **tts_kw)
-                                else:
-                                    tts_model = str(
-                                        getattr(outer._ai_model_registry, "_explainer_tts_model_slug", "gemini-2.5-flash-preview-tts")
+                                    guarded_tts_gate = (
+                                        None
+                                        if active_tts_gate is None
+                                        else (
+                                            active_tts_gate
+                                            if (has_tts_ep and isinstance(active_tts_gate, _DMEG))
+                                            else _EpochGuardedModelGate(active_tts_gate, _epoch_guard_tts)
+                                        )
                                     )
-                                    outer._authorize_auxiliary_gate_fallback(
-                                        route_kind="tts",
-                                        model_id=tts_model,
-                                        max_output_tokens=2048,
-                                        input_bytes=len(body["text"].encode("utf-8")),
-                                    )
-                                    _epoch_guard_tts()
-                                    tts_doc = tts_fn(
-                                        body["text"],
-                                        voice_name=clean_voice,
-                                    )
+                                    if "execution_gate" in tts_params:
+                                        tts_kw: dict[str, Any] = {
+                                            "voice_name": clean_voice,
+                                            "execution_gate": guarded_tts_gate,
+                                        }
+                                        if has_tts_ep:
+                                            tts_kw["epoch_guard"] = _epoch_guard_tts
+                                        tts_doc = tts_fn(body["text"], **tts_kw)
+                                    else:
+                                        tts_model = str(
+                                            getattr(outer._ai_model_registry, "_explainer_tts_model_slug", "gemini-2.5-flash-preview-tts")
+                                        )
+                                        if active_tts_gate is not None:
+                                            auth_aux = getattr(active_tts_gate, "authorize_auxiliary_call", None)
+                                            if callable(auth_aux):
+                                                auth_aux(
+                                                    route_kind="tts",
+                                                    model_id=tts_model,
+                                                    max_output_tokens=2048,
+                                                    input_bytes=len(body["text"].encode("utf-8")),
+                                                )
+                                            else:
+                                                admit_sc = getattr(active_tts_gate, "admit_scout_call", None)
+                                                if callable(admit_sc):
+                                                    admit_sc(model_id=tts_model, request_id=f"tts-{secrets.token_hex(8)}")
+                                        _epoch_guard_tts()
+                                        tts_doc = tts_fn(
+                                            body["text"],
+                                            voice_name=clean_voice,
+                                        )
+                                    if tts_is_device and tts_dev_sha is not None:
+                                        outer._record_device_explainer_stat(tts_dev_sha, "calls_accepted", "/api/explainer-tts")
+                                except OperatorUnavailable:
+                                    if tts_is_device and tts_dev_sha is not None:
+                                        outer._record_device_explainer_stat(tts_dev_sha, "calls_rejected_budget", "/api/explainer-tts")
+                                    raise
+                                finally:
+                                    if tts_is_device and tts_dev_sha is not None:
+                                        outer._release_device_explainer_guard(tts_dev_sha)
                         self._write_json(HTTPStatus.OK, assert_safe_ai_catalog_payload(tts_doc))
                     except _SessionRevokedError:
                         self._reject_unauthorized()

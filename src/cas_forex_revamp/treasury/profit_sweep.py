@@ -880,7 +880,9 @@ class ProfitSweepVault:
                     owner_request_id TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     created_at TEXT NOT NULL,
+                    submitted_at TEXT,
                     settled_at TEXT,
+                    provider_tx_key TEXT,
                     idempotency_key TEXT UNIQUE,
                     error_detail TEXT,
                     conversion_required INTEGER NOT NULL DEFAULT 0,
@@ -974,9 +976,39 @@ class ProfitSweepVault:
                 conn.execute("ALTER TABLE bank_transfers ADD COLUMN withdrawal_status TEXT NOT NULL DEFAULT 'WITHDRAWAL_NOT_STARTED'")
             if "withdrawal_error_detail" not in bt_cols:
                 conn.execute("ALTER TABLE bank_transfers ADD COLUMN withdrawal_error_detail TEXT")
+            if "submitted_at" not in bt_cols:
+                conn.execute("ALTER TABLE bank_transfers ADD COLUMN submitted_at TEXT")
+            if "provider_tx_key" not in bt_cols:
+                conn.execute("ALTER TABLE bank_transfers ADD COLUMN provider_tx_key TEXT")
+            # Backfill provider_tx_key safely on legacy rows without violating uniqueness on corrupt history
+            legacy_tx_rows = conn.execute(
+                "SELECT transfer_id, rail, provider_tx_id FROM bank_transfers "
+                "WHERE provider_tx_id IS NOT NULL AND TRIM(provider_tx_id) != '' "
+                "AND (provider_tx_key IS NULL OR TRIM(provider_tx_key) = '') ORDER BY rowid ASC"
+            ).fetchall()
+            seen_keys = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT provider_tx_key FROM bank_transfers "
+                    "WHERE provider_tx_key IS NOT NULL AND TRIM(provider_tx_key) != ''"
+                ).fetchall()
+            }
+            for lr in legacy_tx_rows:
+                cand_key = self._make_provider_tx_key(str(lr["rail"]), str(lr["provider_tx_id"]))
+                if cand_key and cand_key not in seen_keys:
+                    conn.execute(
+                        "UPDATE bank_transfers SET provider_tx_key = ? WHERE transfer_id = ?",
+                        (cand_key, str(lr["transfer_id"])),
+                    )
+                    seen_keys.add(cand_key)
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_bank_transfers_conv_ref "
                 "ON bank_transfers(conversion_client_ref) WHERE conversion_client_ref IS NOT NULL"
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_bank_transfers_provider_tx_key "
+                "ON bank_transfers(provider_tx_key) "
+                "WHERE provider_tx_key IS NOT NULL AND provider_tx_key != ''"
             )
             conn.execute(
                 "UPDATE bank_transfers SET withdrawal_status = 'WITHDRAWAL_SUBMITTED' "
@@ -2794,6 +2826,15 @@ class ProfitSweepVault:
         )
         return (outcome, tx_id, detail)
 
+    @staticmethod
+    def _make_provider_tx_key(rail: str, provider_tx_id: str) -> str:
+        """Build rail/provider-qualified unique withdrawal transaction key (Scan-Bundle-3 Finding 4)."""
+        clean_rail = str(rail or "").strip().upper()
+        clean_tx = str(provider_tx_id or "").strip()
+        if not clean_rail or not clean_tx:
+            return ""
+        return f"{clean_rail}:{clean_tx}"
+
     @classmethod
     def _parse_withdrawal_history_evidence(
         cls,
@@ -2951,6 +2992,7 @@ class ProfitSweepVault:
         kraken_client: KrakenOfframpClient | None = None,
         exchange_history_checker: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
         owner_request_id: str = "reconcile-conversion",
+        epoch_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Reconcile a frozen CONVERSION_OUTCOME_UNKNOWN / CONVERSION_PENDING transfer against exchange history (Finding [4])."""
         tid = str(transfer_id or "").strip()
@@ -3013,6 +3055,8 @@ class ProfitSweepVault:
         }
         expected_amt_usd = Decimal(str(row["amount_usd_text"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         ts = _iso(self._clock())
+        if epoch_guard is not None:
+            epoch_guard()
         try:
             if exchange_history_checker is not None:
                 if not callable(exchange_history_checker):
@@ -3049,6 +3093,8 @@ class ProfitSweepVault:
         except OfframpSecurityError:
             raise
         except Exception as exc:
+            if epoch_guard is not None:
+                epoch_guard()
             with self._lock, closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
@@ -3082,6 +3128,8 @@ class ProfitSweepVault:
                 f"Conversion history lookup failed ({type(exc).__name__}); transfer remains frozen in CONVERSION_OUTCOME_UNKNOWN"
             ) from None
 
+        if epoch_guard is not None:
+            epoch_guard()
         outcome, rec_tx_id, realized_usd, detail = self._evaluate_conversion_history_evidence(
             rail=rail,
             evidence=evidence,
@@ -3265,8 +3313,9 @@ class ProfitSweepVault:
         kraken_client: KrakenOfframpClient | None = None,
         exchange_history_checker: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
         owner_request_id: str = "reconcile-withdrawal",
+        epoch_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Reconcile a WITHDRAWAL_OUTCOME_UNKNOWN / WITHDRAWAL_PENDING transfer against exchange withdrawal history."""
+        """Reconcile a nonterminal ACH_SUBMITTED / WITHDRAWAL_PENDING / WITHDRAWAL_OUTCOME_UNKNOWN transfer against exchange history (Findings 2, 3, 4)."""
         tid = str(transfer_id or "").strip()
         if not tid:
             raise ContractError("transfer_id is required")
@@ -3291,16 +3340,23 @@ class ProfitSweepVault:
             raise OfframpSecurityError(
                 f"CONVERSION_OUTCOME_UNKNOWN_REQUIRES_RECONCILIATION: reconcile conversion for {tid!r} before withdrawal"
             )
-        if wd_status == WITHDRAWAL_STATUS_SUBMITTED or cur_status in ("ACH_SUBMITTED", "SETTLED"):
+        # Only terminal SETTLED is final; nonterminal ACH_SUBMITTED remains reconcilable (Finding 2).
+        if cur_status == "SETTLED":
             return {
                 "transfer_id": tid,
-                "reconciliation_outcome": "ALREADY_SUBMITTED",
+                "reconciliation_outcome": "ALREADY_SETTLED",
                 "withdrawal_status": WITHDRAWAL_STATUS_SUBMITTED,
                 "provider_tx_id": prov_tx or None,
-                "status": cur_status,
+                "status": "SETTLED",
+                "settled_at": row["settled_at"],
                 "vault": self.snapshot(),
             }
-        if wd_status not in (WITHDRAWAL_STATUS_OUTCOME_UNKNOWN, WITHDRAWAL_STATUS_PENDING):
+        reconcilable_wd_statuses = (
+            WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
+            WITHDRAWAL_STATUS_PENDING,
+            WITHDRAWAL_STATUS_SUBMITTED,
+        )
+        if wd_status not in reconcilable_wd_statuses:
             raise ContractError(
                 f"Transfer {tid!r} withdrawal_status {wd_status!r} does not require withdrawal reconciliation"
             )
@@ -3316,6 +3372,8 @@ class ProfitSweepVault:
             "created_at": str(row["created_at"]),
         }
         ts = _iso(self._clock())
+        if epoch_guard is not None:
+            epoch_guard()
         try:
             if exchange_history_checker is not None:
                 if not callable(exchange_history_checker):
@@ -3344,12 +3402,15 @@ class ProfitSweepVault:
         except OfframpSecurityError:
             raise
         except Exception as exc:
+            if epoch_guard is not None:
+                epoch_guard()
             with self._lock, closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     "UPDATE bank_transfers SET status = 'OUTCOME_UNKNOWN', withdrawal_status = ?, "
                     "withdrawal_error_detail = ?, error_detail = ? "
-                    "WHERE transfer_id = ? AND scope_id = ? AND withdrawal_status IN (?, ?)",
+                    "WHERE transfer_id = ? AND scope_id = ? AND status != 'SETTLED' "
+                    "AND withdrawal_status IN (?, ?, ?)",
                     (
                         WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
                         f"RECONCILE_LOOKUP_ERROR:{type(exc).__name__}",
@@ -3358,6 +3419,7 @@ class ProfitSweepVault:
                         self.scope_id,
                         WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
                         WITHDRAWAL_STATUS_PENDING,
+                        WITHDRAWAL_STATUS_SUBMITTED,
                     ),
                 )
                 self._append_audit(
@@ -3377,6 +3439,9 @@ class ProfitSweepVault:
                 f"Withdrawal history lookup failed ({type(exc).__name__}); transfer remains in WITHDRAWAL_OUTCOME_UNKNOWN"
             ) from None
 
+        if epoch_guard is not None:
+            epoch_guard()
+
         outcome, rec_tx_id, detail = self._parse_withdrawal_history_evidence(
             evidence=evidence,
             expected_client_ref=idem,
@@ -3387,35 +3452,116 @@ class ProfitSweepVault:
         )
 
         if outcome in ("SETTLED", "ACH_SUBMITTED") and rec_tx_id:
+            prov_tx_key = self._make_provider_tx_key(rail, rec_tx_id)
+            settled_ts = ts if outcome == "SETTLED" else None
             with self._lock, closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                cur = conn.execute(
-                    "UPDATE bank_transfers "
-                    "SET status = ?, withdrawal_status = ?, provider_tx_id = ?, settled_at = ?, "
-                    "withdrawal_error_detail = NULL, error_detail = NULL "
-                    "WHERE transfer_id = ? AND scope_id = ? AND withdrawal_status IN (?, ?)",
-                    (
-                        outcome,
-                        WITHDRAWAL_STATUS_SUBMITTED,
-                        rec_tx_id,
+                if epoch_guard is not None:
+                    try:
+                        epoch_guard()
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+                dup_wd = conn.execute(
+                    "SELECT transfer_id FROM bank_transfers "
+                    "WHERE (provider_tx_key = ? OR (rail = ? AND provider_tx_id = ?)) AND transfer_id != ?",
+                    (prov_tx_key, rail, rec_tx_id, tid),
+                ).fetchone()
+                if dup_wd is not None:
+                    conn.execute(
+                        "UPDATE bank_transfers "
+                        "SET status = 'OUTCOME_UNKNOWN', withdrawal_status = ?, "
+                        "provider_tx_id = NULL, provider_tx_key = NULL, settled_at = NULL, "
+                        "withdrawal_error_detail = ?, error_detail = ? "
+                        "WHERE transfer_id = ? AND scope_id = ? AND status != 'SETTLED'",
+                        (
+                            WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
+                            "REPLAYED_WITHDRAWAL_PROVIDER_TX_ID",
+                            "REPLAYED_WITHDRAWAL_PROVIDER_TX_ID",
+                            tid,
+                            self.scope_id,
+                        ),
+                    )
+                    self._append_audit(
+                        conn,
+                        "ACH_WITHDRAWAL_RECONCILIATION_TX_COLLISION",
+                        {
+                            "transfer_id": tid,
+                            "idempotency_key": idem,
+                            "rail": rail,
+                            "colliding_provider_tx_id": rec_tx_id,
+                            "existing_transfer_id": str(dup_wd["transfer_id"]),
+                            "owner_request_id": owner_request_id,
+                        },
                         ts,
-                        tid,
-                        self.scope_id,
-                        WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
-                        WITHDRAWAL_STATUS_PENDING,
-                    ),
-                )
+                    )
+                    conn.execute("COMMIT")
+                    conn.commit()
+                    raise OfframpSecurityError(
+                        f"Replayed withdrawal provider_tx_id {rec_tx_id!r} on {rail} already bound to {dup_wd['transfer_id']!r}"
+                    )
+                try:
+                    cur = conn.execute(
+                        "UPDATE bank_transfers "
+                        "SET status = ?, withdrawal_status = ?, provider_tx_id = ?, provider_tx_key = ?, "
+                        "submitted_at = COALESCE(submitted_at, ?), settled_at = ?, "
+                        "withdrawal_error_detail = NULL, error_detail = NULL "
+                        "WHERE transfer_id = ? AND scope_id = ? AND status != 'SETTLED' "
+                        "AND withdrawal_status IN (?, ?, ?)",
+                        (
+                            outcome,
+                            WITHDRAWAL_STATUS_SUBMITTED,
+                            rec_tx_id,
+                            prov_tx_key,
+                            ts,
+                            settled_ts,
+                            tid,
+                            self.scope_id,
+                            WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
+                            WITHDRAWAL_STATUS_PENDING,
+                            WITHDRAWAL_STATUS_SUBMITTED,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    conn.execute("ROLLBACK")
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "UPDATE bank_transfers "
+                        "SET status = 'OUTCOME_UNKNOWN', withdrawal_status = ?, "
+                        "provider_tx_id = NULL, provider_tx_key = NULL, settled_at = NULL, "
+                        "withdrawal_error_detail = ?, error_detail = ? "
+                        "WHERE transfer_id = ? AND scope_id = ? AND status != 'SETTLED'",
+                        (
+                            WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
+                            "REPLAYED_WITHDRAWAL_PROVIDER_TX_ID",
+                            "REPLAYED_WITHDRAWAL_PROVIDER_TX_ID",
+                            tid,
+                            self.scope_id,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                    conn.commit()
+                    raise OfframpSecurityError(
+                        f"Concurrent withdrawal provider_tx_id collision for {rec_tx_id!r} on {rail}"
+                    ) from None
                 if cur.rowcount != 1:
                     conn.execute("ROLLBACK")
                     raise ContractError(f"Transfer {tid!r} withdrawal state changed concurrently")
+                audit_evt = (
+                    "ACH_WITHDRAWAL_RECONCILED_SETTLED"
+                    if outcome == "SETTLED"
+                    else "ACH_WITHDRAWAL_RECONCILED_SUBMITTED"
+                )
                 self._append_audit(
                     conn,
-                    "ACH_WITHDRAWAL_RECONCILED_SUBMITTED",
+                    audit_evt,
                     {
                         "transfer_id": tid,
                         "idempotency_key": idem,
                         "provider_tx_id": rec_tx_id,
+                        "provider_tx_key": prov_tx_key,
                         "status": outcome,
+                        "settled_at": settled_ts,
                         "detail": detail,
                         "owner_request_id": owner_request_id,
                     },
@@ -3429,17 +3575,26 @@ class ProfitSweepVault:
                 "withdrawal_status": WITHDRAWAL_STATUS_SUBMITTED,
                 "provider_tx_id": rec_tx_id,
                 "status": outcome,
+                "settled_at": settled_ts,
                 "vault": self.snapshot(),
             }
 
         if outcome == "NOT_EXECUTED":
             with self._lock, closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if epoch_guard is not None:
+                    try:
+                        epoch_guard()
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
                 cur = conn.execute(
                     "UPDATE bank_transfers "
                     "SET status = 'RESERVED_PENDING_DISPATCH', withdrawal_status = ?, "
+                    "provider_tx_id = NULL, provider_tx_key = NULL, submitted_at = NULL, settled_at = NULL, "
                     "withdrawal_error_detail = ?, error_detail = NULL "
-                    "WHERE transfer_id = ? AND scope_id = ? AND withdrawal_status IN (?, ?)",
+                    "WHERE transfer_id = ? AND scope_id = ? AND status != 'SETTLED' "
+                    "AND withdrawal_status IN (?, ?, ?)",
                     (
                         WITHDRAWAL_STATUS_NOT_STARTED,
                         f"RECONCILED_NOT_EXECUTED:{detail[:140]}",
@@ -3447,6 +3602,7 @@ class ProfitSweepVault:
                         self.scope_id,
                         WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
                         WITHDRAWAL_STATUS_PENDING,
+                        WITHDRAWAL_STATUS_SUBMITTED,
                     ),
                 )
                 if cur.rowcount != 1:
@@ -3471,16 +3627,24 @@ class ProfitSweepVault:
                 "withdrawal_status": WITHDRAWAL_STATUS_NOT_STARTED,
                 "provider_tx_id": None,
                 "status": "RESERVED_PENDING_DISPATCH",
+                "settled_at": None,
                 "vault": self.snapshot(),
             }
 
         with self._lock, closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if epoch_guard is not None:
+                try:
+                    epoch_guard()
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
             conn.execute(
                 "UPDATE bank_transfers "
-                "SET status = 'OUTCOME_UNKNOWN', withdrawal_status = ?, "
+                "SET status = 'OUTCOME_UNKNOWN', withdrawal_status = ?, settled_at = NULL, "
                 "withdrawal_error_detail = ?, error_detail = ? "
-                "WHERE transfer_id = ? AND scope_id = ? AND withdrawal_status IN (?, ?)",
+                "WHERE transfer_id = ? AND scope_id = ? AND status != 'SETTLED' "
+                "AND withdrawal_status IN (?, ?, ?)",
                 (
                     WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
                     f"RECONCILE_UNRESOLVED:{detail[:140]}",
@@ -3489,6 +3653,7 @@ class ProfitSweepVault:
                     self.scope_id,
                     WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
                     WITHDRAWAL_STATUS_PENDING,
+                    WITHDRAWAL_STATUS_SUBMITTED,
                 ),
             )
             self._append_audit(
@@ -4426,6 +4591,23 @@ class ProfitSweepVault:
                         amount_usd=amt_q, client_reference_id=eff_idem
                     )
                     raw_tx = resp.get("refid") if isinstance(resp, Mapping) else None
+                if isinstance(resp, Mapping):
+                    raw_ack_st = resp.get("status")
+                    if raw_ack_st is not None and str(raw_ack_st).strip():
+                        ack_st_up = str(raw_ack_st).strip().upper()
+                        if ack_st_up in {
+                            "FAILED",
+                            "REJECTED",
+                            "CANCELLED",
+                            "CANCELED",
+                            "FAILED_NOT_EXECUTED",
+                            "NOT_EXECUTED",
+                            "ERROR",
+                            "DENIED",
+                        }:
+                            raise OfframpSecurityError(
+                                f"Provider {rail} withdrawal acknowledgement returned non-success status {ack_st_up!r}; retaining OUTCOME_UNKNOWN"
+                            )
                 provider_tx = str(raw_tx).strip() if isinstance(raw_tx, str) and raw_tx.strip() else ""
                 if not provider_tx:
                     raise OfframpSecurityError(
@@ -4467,15 +4649,95 @@ class ProfitSweepVault:
                 raise
 
             ts_done = _iso(self._clock())
+            prov_tx_key = self._make_provider_tx_key(rail, provider_tx)
             with self._lock, closing(self._connect()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE bank_transfers "
-                    "SET status = 'ACH_SUBMITTED', withdrawal_status = ?, provider_tx_id = ?, "
-                    "settled_at = ?, error_detail = NULL, withdrawal_error_detail = NULL "
-                    "WHERE transfer_id = ? AND scope_id = ?",
-                    (WITHDRAWAL_STATUS_SUBMITTED, provider_tx, ts_done, transfer_id, self.scope_id),
-                )
+                dup_ack = conn.execute(
+                    "SELECT transfer_id FROM bank_transfers "
+                    "WHERE (provider_tx_key = ? OR (rail = ? AND provider_tx_id = ?)) AND transfer_id != ?",
+                    (prov_tx_key, rail, provider_tx, transfer_id),
+                ).fetchone()
+                if dup_ack is not None:
+                    conn.execute(
+                        "UPDATE bank_transfers "
+                        "SET status = 'OUTCOME_UNKNOWN', withdrawal_status = ?, "
+                        "provider_tx_id = NULL, provider_tx_key = NULL, submitted_at = NULL, settled_at = NULL, "
+                        "error_detail = ?, withdrawal_error_detail = ? "
+                        "WHERE transfer_id = ? AND scope_id = ?",
+                        (
+                            WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
+                            "REPLAYED_WITHDRAWAL_PROVIDER_TX_ID",
+                            "REPLAYED_WITHDRAWAL_PROVIDER_TX_ID",
+                            transfer_id,
+                            self.scope_id,
+                        ),
+                    )
+                    self._append_audit(
+                        conn,
+                        "ACH_OFFRAMP_PROVIDER_TX_COLLISION",
+                        {
+                            "transfer_id": transfer_id,
+                            "idempotency_key": eff_idem,
+                            "rail": rail,
+                            "colliding_provider_tx_id": provider_tx,
+                            "existing_transfer_id": str(dup_ack["transfer_id"]),
+                        },
+                        ts_done,
+                    )
+                    conn.execute("COMMIT")
+                    conn.commit()
+                    raise OfframpSecurityError(
+                        f"Replayed withdrawal provider_tx_id {provider_tx!r} on {rail} already bound to {dup_ack['transfer_id']!r}"
+                    )
+                try:
+                    conn.execute(
+                        "UPDATE bank_transfers "
+                        "SET status = 'ACH_SUBMITTED', withdrawal_status = ?, provider_tx_id = ?, "
+                        "provider_tx_key = ?, submitted_at = ?, settled_at = NULL, "
+                        "error_detail = NULL, withdrawal_error_detail = NULL "
+                        "WHERE transfer_id = ? AND scope_id = ?",
+                        (
+                            WITHDRAWAL_STATUS_SUBMITTED,
+                            provider_tx,
+                            prov_tx_key,
+                            ts_done,
+                            transfer_id,
+                            self.scope_id,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    conn.execute("ROLLBACK")
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "UPDATE bank_transfers "
+                        "SET status = 'OUTCOME_UNKNOWN', withdrawal_status = ?, "
+                        "provider_tx_id = NULL, provider_tx_key = NULL, submitted_at = NULL, settled_at = NULL, "
+                        "error_detail = ?, withdrawal_error_detail = ? "
+                        "WHERE transfer_id = ? AND scope_id = ?",
+                        (
+                            WITHDRAWAL_STATUS_OUTCOME_UNKNOWN,
+                            "REPLAYED_WITHDRAWAL_PROVIDER_TX_ID",
+                            "REPLAYED_WITHDRAWAL_PROVIDER_TX_ID",
+                            transfer_id,
+                            self.scope_id,
+                        ),
+                    )
+                    self._append_audit(
+                        conn,
+                        "ACH_OFFRAMP_PROVIDER_TX_COLLISION",
+                        {
+                            "transfer_id": transfer_id,
+                            "idempotency_key": eff_idem,
+                            "rail": rail,
+                            "colliding_provider_tx_id": provider_tx,
+                        },
+                        ts_done,
+                    )
+                    conn.execute("COMMIT")
+                    conn.commit()
+                    raise OfframpSecurityError(
+                        f"Concurrent withdrawal provider_tx_id collision for {provider_tx!r} on {rail}"
+                    ) from None
                 self._append_audit(
                     conn,
                     "ACH_OFFRAMP_SUBMITTED",
@@ -4486,6 +4748,9 @@ class ProfitSweepVault:
                         "destination_bank_id": dest_bank,
                         "amount_usd": decimal_text(amt_q),
                         "provider_tx_id": provider_tx,
+                        "provider_tx_key": prov_tx_key,
+                        "submitted_at": ts_done,
+                        "settled_at": None,
                         "conversion_status": conv_status,
                         "conversion_tx_id": conv_tx_id,
                         "withdrawal_status": WITHDRAWAL_STATUS_SUBMITTED,
@@ -4499,6 +4764,8 @@ class ProfitSweepVault:
                 "idempotency_key": eff_idem,
                 "provider_tx_id": provider_tx,
                 "status": "ACH_SUBMITTED",
+                "submitted_at": ts_done,
+                "settled_at": None,
                 "conversion_status": conv_status,
                 "conversion_client_ref": conv_client_ref,
                 "conversion_tx_id": conv_tx_id,
@@ -4712,6 +4979,8 @@ class ProfitSweepVault:
                         "created_at": str(r["created_at"]),
                         "settled_at": r["settled_at"],
                     }
+                    if "submitted_at" in r_keys:
+                        t_item["submitted_at"] = r["submitted_at"]
                     if "conversion_status" in r_keys:
                         t_item["conversion_status"] = str(r["conversion_status"] or CONVERSION_STATUS_NOT_REQUIRED)
                     if "conversion_client_ref" in r_keys:
