@@ -56,6 +56,10 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from cas_forex_revamp.operator.decisions import OperatorUnavailable
 from cas_forex_revamp.operator.frontier_backends import assert_safe_ai_catalog_payload
+from cas_forex_revamp.venue.macro_weather_radar import (
+    DEFAULT_REFRESH_INTERVAL_SECONDS as MACRO_RADAR_REFRESH_SECONDS,
+    MacroWeatherRadar,
+)
 from cas_forex_revamp.operator.telegram_alert_notifier import TelegramAlertNotifier
 from cas_forex_revamp.composition.autonomous_trader import build_enriched_compounding_payload
 from cas_forex_revamp.composition.option_b_paper_runner import OptionBPaperDemoRunner
@@ -1773,6 +1777,7 @@ _KNOWN_METRICS_ROUTES: frozenset[str] = frozenset({
     "/api/demo-high-growth-profile",
     "/api/telegram-alerts",
     "/api/ai-strategy-lab",
+    "/api/macro-radar",
 })
 
 _CONTENT_TYPES: dict[str, str] = {
@@ -1879,6 +1884,7 @@ class LoopbackCockpitServer:
         demo_high_growth_store: DemoHighGrowthProfileStore | None = None,
         telegram_notifier: TelegramAlertNotifier | None = None,
         adaptive_strategy_lab: AdaptiveStrategyLab | None = None,
+        macro_radar: MacroWeatherRadar | None = None,
         phase8_bridge: Any | None = None,
         owner_recovery: Any | None = None,
         model_execution_gate: Any | None = None,
@@ -1951,6 +1957,10 @@ class LoopbackCockpitServer:
         if adaptive_strategy_lab is None and autonomous_trader is not None:
             adaptive_strategy_lab = getattr(autonomous_trader, "adaptive_strategy_lab", None)
         self._adaptive_strategy_lab = adaptive_strategy_lab
+        if macro_radar is None and autonomous_trader is not None:
+            macro_radar = getattr(autonomous_trader, "macro_radar", None)
+        self._macro_radar: MacroWeatherRadar | None = macro_radar
+        self._last_manual_macro_refresh_mono: float = 0.0
         inferred_p8 = phase8_bridge
         if inferred_p8 is None and autonomous_trader is not None:
             inferred_p8 = getattr(autonomous_trader, "phase8_bridge", None) or getattr(
@@ -3178,6 +3188,58 @@ class LoopbackCockpitServer:
         snap["session_scope"] = str(session_scope)
         return assert_safe_ai_catalog_payload(snap)
 
+    def _resolve_macro_radar(self) -> MacroWeatherRadar | None:
+        radar = self._macro_radar
+        if radar is None and self._autonomous_trader is not None:
+            radar = getattr(self._autonomous_trader, "macro_radar", None)
+        return radar
+
+    def _read_macro_radar_snapshot(self, *, owner_controls_allowed: bool) -> dict[str, Any]:
+        radar = self._resolve_macro_radar()
+        if radar is None:
+            snap: dict[str, Any] = {
+                "schema": "cas-forex.macro-weather-radar/1",
+                "read_only": True,
+                "enabled": False,
+                "enforcement_mode": "SHADOW",
+                "shadow_mode": True,
+                "fresh": False,
+                "observed_at": None,
+                "age_seconds": None,
+                "refresh_count": 0,
+                "sources": {
+                    "kalshi": {"status": "STANDBY", "contract_count": 0, "last_error": None},
+                    "polymarket": {"status": "STANDBY", "contract_count": 0, "last_error": None},
+                },
+                "weather_level": "CLEAR",
+                "weather_summary": "Macro Weather Radar is standing by.",
+                "advisory_action": "NORMAL",
+                "recommended_risk_cap_bps": None,
+                "uncertainty_level": "CALM",
+                "uncertainty_score": "0.00",
+                "coin_flip_count": 0,
+                "shock_active": False,
+                "max_odds_jump_pct": "0.00",
+                "shock_threshold_pct": "10.00",
+                "severe_shock_threshold_pct": "15.00",
+                "shock_events": [],
+                "usd_bias": "NEUTRAL",
+                "risk_sentiment": "NEUTRAL",
+                "shadow_stats": {
+                    "proposals_observed": 0,
+                    "would_pause_count": 0,
+                    "would_throttle_count": 0,
+                    "aligned_with_usd_bias": 0,
+                    "against_usd_bias": 0,
+                },
+                "contracts": [],
+            }
+        else:
+            snap = radar.snapshot()
+        snap = dict(snap)
+        snap["owner_controls_allowed"] = bool(owner_controls_allowed)
+        return assert_safe_ai_catalog_payload(snap)
+
     def _read_ai_strategy_lab_snapshot(
         self,
         *,
@@ -3949,6 +4011,19 @@ class LoopbackCockpitServer:
                                 {"error": "Option B paper demo snapshot unavailable"},
                             )
                         return
+                    if route == "/api/macro-radar":
+                        try:
+                            mr_snap = outer._read_macro_radar_snapshot(
+                                owner_controls_allowed=(auth_scope == SESSION_SCOPE_OWNER_FULL)
+                            )
+                            self._write_json(HTTPStatus.OK, mr_snap)
+                        except Exception as exc:
+                            outer._last_routing_error = type(exc).__name__
+                            self._write_json(
+                                HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": "Macro Weather Radar snapshot unavailable"},
+                            )
+                        return
                     if route == "/api/telegram-alerts":
                         try:
                             tg_obj = outer._telegram_notifier
@@ -4093,6 +4168,8 @@ class LoopbackCockpitServer:
                             last_option_b_mono = 0.0
                             last_dhg_json = ""
                             last_dhg_mono = 0.0
+                            last_macro_radar_json = ""
+                            last_macro_radar_mono = 0.0
                             outer._record_sse_client(1)
                             sse_client_recorded = True
                             try:
@@ -4318,6 +4395,27 @@ class LoopbackCockpitServer:
                                             except Exception as exc:
                                                 outer._last_routing_error = type(exc).__name__
                                                 eframe = f"event: error\ndata: {json.dumps({'source': 'ai_strategy_lab', 'error': 'AI Strategy Lab snapshot unavailable'})}\n\n".encode("utf-8")
+                                                self.wfile.write(eframe)
+                                                emitted_events += 1
+                                        if outer._resolve_macro_radar() is not None:
+                                            try:
+                                                mrsnap = outer._read_macro_radar_snapshot(
+                                                    owner_controls_allowed=(auth_scope == SESSION_SCOPE_OWNER_FULL)
+                                                )
+                                                mrjson = json.dumps(mrsnap, sort_keys=False)
+                                                if (
+                                                    not last_macro_radar_json
+                                                    or mrjson != last_macro_radar_json
+                                                    or (now_mono - last_macro_radar_mono) >= 5.0
+                                                ):
+                                                    last_macro_radar_json = mrjson
+                                                    last_macro_radar_mono = now_mono
+                                                    mrframe = f"event: macro_radar\ndata: {mrjson}\n\n".encode("utf-8")
+                                                    self.wfile.write(mrframe)
+                                                    emitted_events += 1
+                                            except Exception as exc:
+                                                outer._last_routing_error = type(exc).__name__
+                                                eframe = f"event: error\ndata: {json.dumps({'source': 'macro_radar', 'error': 'Macro Weather Radar unavailable'})}\n\n".encode("utf-8")
                                                 self.wfile.write(eframe)
                                                 emitted_events += 1
                                         if emitted_events > 0:
@@ -5451,6 +5549,85 @@ class LoopbackCockpitServer:
                         self._write_json(code, {"error": str(exc)})
                     return
 
+                if route == "/api/macro-radar":
+                    radar_inst = outer._resolve_macro_radar()
+                    if radar_inst is None:
+                        self._drain_small_request_body(max_bytes=16384)
+                        self._write_json(HTTPStatus.NOT_FOUND, {"error": "Macro Weather Radar not configured"})
+                        return
+                    try:
+                        body = self._read_json_body(max_bytes=16384)
+                        if not outer._verify_commit_epoch(supplied_tok, auth_epoch):
+                            self._reject_unauthorized()
+                            return
+                        if auth_scope != SESSION_SCOPE_OWNER_FULL:
+                            self._reject_insufficient_scope()
+                            return
+                        if type(body) is not dict:
+                            raise ContractError("JSON object required")
+                        raw_act = body.get("action")
+                        if not isinstance(raw_act, str) or not raw_act.strip():
+                            raise ContractError("action field required")
+                        act_norm = raw_act.strip().upper()
+                        if act_norm == "REFRESH_NOW":
+                            extra = sorted(set(body.keys()) - {"action"})
+                            if extra:
+                                raise ContractError(f"Unexpected properties in REFRESH_NOW: {extra}")
+                            now_m = time.monotonic()
+                            if (now_m - outer._last_manual_macro_refresh_mono) < 10.0:
+                                self._write_json(
+                                    HTTPStatus.TOO_MANY_REQUESTS,
+                                    {"error": "Please wait 10 seconds between manual Macro Radar refreshes."},
+                                )
+                                return
+                            outer._last_manual_macro_refresh_mono = now_m
+                            radar_inst.refresh()
+                            if not outer._verify_commit_epoch(supplied_tok, auth_epoch):
+                                self._reject_unauthorized()
+                                return
+                            mr_snap = outer._read_macro_radar_snapshot(owner_controls_allowed=True)
+                            outer.notify_stream_updated()
+                            self._write_json(
+                                HTTPStatus.OK,
+                                assert_safe_ai_catalog_payload({"ok": True, "macro_radar": mr_snap}),
+                            )
+                            return
+                        with outer._commit_lease(supplied_tok, auth_epoch):
+                            if act_norm == "SET_MODE":
+                                extra = sorted(set(body.keys()) - {"action", "enforcement_mode"})
+                                if extra:
+                                    raise ContractError(f"Unexpected properties in SET_MODE: {extra}")
+                                radar_inst.set_enforcement_mode(
+                                    str(body.get("enforcement_mode") or ""),
+                                    actor="cockpit_owner",
+                                )
+                            elif act_norm == "SET_ENABLED":
+                                extra = sorted(set(body.keys()) - {"action", "enabled"})
+                                if extra:
+                                    raise ContractError(f"Unexpected properties in SET_ENABLED: {extra}")
+                                en_val = body.get("enabled")
+                                if type(en_val) is not bool:
+                                    raise ContractError("enabled must be a strict boolean")
+                                radar_inst.set_enabled(en_val, actor="cockpit_owner")
+                            else:
+                                raise ContractError(f"Unsupported Macro Weather Radar action {act_norm!r}")
+                            mr_snap = outer._read_macro_radar_snapshot(owner_controls_allowed=True)
+                        outer.notify_stream_updated()
+                        self._write_json(
+                            HTTPStatus.OK,
+                            assert_safe_ai_catalog_payload({"ok": True, "macro_radar": mr_snap}),
+                        )
+                    except (ContractError, ValueError, TypeError) as exc:
+                        self._write_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    except _SessionRevokedError:
+                        self._reject_unauthorized()
+                    except Exception as exc:
+                        outer._last_routing_error = type(exc).__name__
+                        self._write_json(
+                            HTTPStatus.INTERNAL_SERVER_ERROR,
+                            {"error": "Macro Weather Radar update failed"},
+                        )
+                    return
                 if route == "/api/ai-strategy-lab":
                     lab_inst = outer._adaptive_strategy_lab
                     if lab_inst is None and outer._autonomous_trader is not None:
@@ -6165,6 +6342,12 @@ class LoopbackCockpitServer:
                             def _epoch_guard_ask() -> None:
                                 outer._assert_epoch_active(supplied_tok, auth_epoch, allow_device_scope=True)
 
+                            mr_ask = outer._resolve_macro_radar()
+                            if mr_ask is not None:
+                                try:
+                                    ctx_summary["macro_radar"] = mr_ask.compact_summary()
+                                except Exception as exc_mr_ctx:
+                                    outer._last_routing_error = type(exc_mr_ctx).__name__
                             safe_ctx = assert_safe_ai_catalog_payload(ctx_summary)
                             _epoch_guard_ask()
                             ask_is_device = auth_scope != SESSION_SCOPE_OWNER_FULL
@@ -7163,6 +7346,8 @@ def run_cockpit_cli(
         db_path=runtime_state.state_dir / "adaptive_strategy_lab.sqlite3",
     )
     trader.bind_adaptive_strategy_lab(adaptive_strategy_lab)
+    macro_radar = MacroWeatherRadar()
+    trader.bind_macro_radar(macro_radar)
     if runtime_state.parallel_tiers is not None and callable(
         getattr(runtime_state.parallel_tiers, "bind_adaptive_strategy_lab", None)
     ):
@@ -7195,6 +7380,7 @@ def run_cockpit_cli(
         demo_high_growth_store=demo_high_growth_store,
         telegram_notifier=telegram_notifier,
         adaptive_strategy_lab=adaptive_strategy_lab,
+        macro_radar=macro_radar,
         owner_recovery=runtime_state.owner_recovery,
         model_execution_gate=runtime_state.model_gate,
         token_file=str(merged.get("CAS_FOREX_COCKPIT_TOKEN_FILE", "")).strip() or None,
@@ -7282,6 +7468,24 @@ def run_cockpit_cli(
         fast_poller.start()
     if args.poll_seconds > 0 and feed_client is not None:
         poller.start()
+
+    def _macro_radar_loop() -> None:
+        refresh_sec = max(30.0, float(MACRO_RADAR_REFRESH_SECONDS))
+        while not stop_flag.is_set():
+            try:
+                macro_radar.refresh()
+                srv.notify_stream_updated()
+            except Exception as exc_mr_bg:
+                print(f"[macro-radar] Background refresh skipped ({type(exc_mr_bg).__name__}).")
+            if stop_flag.wait(refresh_sec):
+                break
+
+    if args.poll_seconds > 0:
+        threading.Thread(
+            target=_macro_radar_loop,
+            name="cas-forex-macro-radar",
+            daemon=True,
+        ).start()
     if args.autonomous_ai and runtime_state.profit_vault is not None:
         threading.Thread(
             target=lambda: trader._attempt_startup_vault_sync_post_protection(trader._now()),

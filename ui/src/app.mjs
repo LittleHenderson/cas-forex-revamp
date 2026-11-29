@@ -89,6 +89,12 @@ import {
   patchAiStrategyLabPanelInPlace,
 } from './ai-strategy-lab-panel.mjs';
 import {
+  STATIC_MACRO_RADAR,
+  normalizeMacroRadar,
+  resolveCockpitMacroRadar,
+  patchMacroWeatherRadarPanelInPlace,
+} from './macro-radar-panel.mjs';
+import {
   attachScrollActivityListeners,
   captureScrollSnapshot,
   createScrollActivityGuard,
@@ -228,6 +234,7 @@ let state = {
   optionBDemo: STATIC_OPTION_B_DEMO,
   demoHighGrowth: STATIC_DEMO_HIGH_GROWTH,
   aiStrategyLab: STATIC_AI_STRATEGY_LAB,
+  macroRadar: STATIC_MACRO_RADAR,
   unlockDraft: '',
   unlockKeyVisible: false,
   sessionScope: initialSessionScope,
@@ -622,6 +629,11 @@ function handleSseEvent(eventName, dataText) {
       state.aiStrategyLab = normalizeAiStrategyLab(parseUniqueJSON(dataText, MAX_AI_PAYLOAD_BYTES));
       syncAiStrategyLabDom();
     } catch { /* Ignore malformed AI Strategy Lab frame. */ }
+  } else if (eventName === 'macro_radar') {
+    try {
+      state.macroRadar = normalizeMacroRadar(parseUniqueJSON(dataText, MAX_AI_PAYLOAD_BYTES));
+      syncMacroRadarDom();
+    } catch { /* Ignore malformed Macro Weather Radar frame. */ }
   }
 }
 
@@ -792,6 +804,7 @@ async function readAiCockpitFeeds() {
   await readOptionBDemo();
   await readDemoHighGrowth();
   await readAiStrategyLab();
+  await readMacroRadar();
 }
 
 const LIVE_COCKPIT_POLL_MS = 4000;
@@ -836,6 +849,52 @@ async function readOptionBDemo() {
     const rawOb = await readStatic(new URL('/api/option-b-demo', window.location.origin), MAX_AI_PAYLOAD_BYTES);
     state.optionBDemo = normalizeOptionBDemo(parseUniqueJSON(rawOb, MAX_AI_PAYLOAD_BYTES));
   } catch { /* Keep prior verified Option B paper demo snapshot. */ }
+}
+
+async function readMacroRadar() {
+  try {
+    const rawMr = await readStatic(new URL('/api/macro-radar', window.location.origin), MAX_AI_PAYLOAD_BYTES);
+    state.macroRadar = normalizeMacroRadar(parseUniqueJSON(rawMr, MAX_AI_PAYLOAD_BYTES));
+  } catch { /* Keep prior verified Macro Weather Radar snapshot. */ }
+}
+
+function syncMacroRadarDom(focusSelector = null) {
+  const scrollSnap = captureScrollSnapshot(document, window);
+  const panelEl = root.querySelector('[data-macro-radar="true"]');
+  if (panelEl) {
+    patchMacroWeatherRadarPanelInPlace(panelEl, resolveCockpitMacroRadar(state));
+    if (focusSelector) {
+      panelEl.querySelector(focusSelector)?.focus({ preventScroll: true });
+    }
+  }
+  restoreScrollPosition(scrollSnap);
+}
+
+async function submitMacroRadarMutation(payload, focusSelector = null) {
+  if (!state.liveStreamConnected) return;
+  if (!isStrictOwnerCompoundingSession()) {
+    requireOwnerControlOrWarn('Macro Weather Radar control');
+    return;
+  }
+  try {
+    const res = await postLoopbackJson('/api/macro-radar', payload);
+    if (res?.macro_radar) {
+      state.macroRadar = normalizeMacroRadar(res.macro_radar);
+    } else {
+      await readMacroRadar();
+    }
+    state.aiIssue = null;
+    syncMacroRadarDom(focusSelector);
+    announce('Macro Weather Radar updated.');
+  } catch (error) {
+    if (error?.status === 403) {
+      state.ownerControlsAllowed = false;
+    }
+    state.aiIssue = error instanceof Error ? error.message : 'Macro Weather Radar update failed.';
+    announce(state.aiIssue);
+    await readMacroRadar();
+    syncMacroRadarDom(focusSelector);
+  }
 }
 
 async function readAiStrategyLab() {
@@ -1037,6 +1096,7 @@ async function pollLiveCockpitState() {
     await readOptionBDemo();
     await readDemoHighGrowth();
     await readAiStrategyLab();
+    await readMacroRadar();
     try {
       const rawTg = await readStatic(new URL('/api/telegram-alerts', window.location.origin), MAX_AI_PAYLOAD_BYTES);
       state.telegramAlerts = parseUniqueJSON(rawTg, MAX_AI_PAYLOAD_BYTES);
@@ -1815,6 +1875,27 @@ root.addEventListener('click', (event) => {
     void submitParallelTiersMutation(
       { action: 'REPLENISH_ALL_TIERS', reason: 'Owner cockpit replenish all tiers' },
       '[data-pt-action="REPLENISH_ALL_TIERS"]',
+    );
+    return;
+  }
+  if (target.dataset.mrAction === 'SET_MODE' && target.dataset.mrValue) {
+    void submitMacroRadarMutation(
+      { action: 'SET_MODE', enforcement_mode: target.dataset.mrValue },
+      '[data-mr-action="SET_MODE"]',
+    );
+    return;
+  }
+  if (target.dataset.mrAction === 'SET_ENABLED' && target.dataset.mrValue) {
+    void submitMacroRadarMutation(
+      { action: 'SET_ENABLED', enabled: target.dataset.mrValue === 'true' },
+      '[data-mr-action="SET_ENABLED"]',
+    );
+    return;
+  }
+  if (target.dataset.mrAction === 'REFRESH_NOW') {
+    void submitMacroRadarMutation(
+      { action: 'REFRESH_NOW' },
+      '[data-mr-action="REFRESH_NOW"]',
     );
     return;
   }

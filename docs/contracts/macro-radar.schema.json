@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cas-forex:macro-weather-radar:1.0",
+  "title": "MacroWeatherRadarSnapshot",
+  "description": "Read-only Kalshi & Polymarket macro weather radar snapshot for GET /api/macro-radar.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "read_only",
+    "enabled",
+    "enforcement_mode",
+    "shadow_mode",
+    "fresh",
+    "observed_at",
+    "age_seconds",
+    "refresh_count",
+    "sources",
+    "weather_level",
+    "weather_summary",
+    "advisory_action",
+    "recommended_risk_cap_bps",
+    "uncertainty_level",
+    "uncertainty_score",
+    "coin_flip_count",
+    "shock_active",
+    "max_odds_jump_pct",
+    "shock_threshold_pct",
+    "severe_shock_threshold_pct",
+    "shock_events",
+    "usd_bias",
+    "risk_sentiment",
+    "shadow_stats",
+    "contracts"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cas-forex.macro-weather-radar/1"
+    },
+    "read_only": {
+      "const": true
+    },
+    "enabled": {
+      "type": "boolean"
+    },
+    "enforcement_mode": {
+      "enum": [
+        "SHADOW",
+        "ACTIVE_GUARD"
+      ]
+    },
+    "shadow_mode": {
+      "type": "boolean"
+    },
+    "fresh": {
+      "type": "boolean"
+    },
+    "observed_at": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 40
+        }
+      ]
+    },
+    "age_seconds": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        }
+      ]
+    },
+    "refresh_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "owner_controls_allowed": {
+      "type": "boolean"
+    },
+    "sources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kalshi",
+        "polymarket"
+      ],
+      "properties": {
+        "kalshi": {
+          "$ref": "#/$defs/sourceHealth"
+        },
+        "polymarket": {
+          "$ref": "#/$defs/sourceHealth"
+        }
+      }
+    },
+    "weather_level": {
+      "enum": [
+        "CLEAR",
+        "WATCH",
+        "STORM",
+        "SEVERE_STORM"
+      ]
+    },
+    "weather_summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240
+    },
+    "advisory_action": {
+      "enum": [
+        "NORMAL",
+        "CAUTIOUS_SIZE",
+        "DIAL_SAFE_020",
+        "PAUSE_NEW_ENTRIES"
+      ]
+    },
+    "recommended_risk_cap_bps": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        }
+      ]
+    },
+    "uncertainty_level": {
+      "enum": [
+        "CALM",
+        "ELEVATED",
+        "COIN_FLIP"
+      ]
+    },
+    "uncertainty_score": {
+      "$ref": "#/$defs/decimal"
+    },
+    "coin_flip_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "shock_active": {
+      "type": "boolean"
+    },
+    "max_odds_jump_pct": {
+      "$ref": "#/$defs/decimal"
+    },
+    "shock_threshold_pct": {
+      "$ref": "#/$defs/decimal"
+    },
+    "severe_shock_threshold_pct": {
+      "$ref": "#/$defs/decimal"
+    },
+    "shock_events": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "contract_id",
+          "category",
+          "title",
+          "yes_pct",
+          "jump_15m_pct"
+        ],
+        "properties": {
+          "source": {
+            "enum": [
+              "KALSHI",
+              "POLYMARKET"
+            ]
+          },
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "category": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "yes_pct": {
+            "$ref": "#/$defs/decimal"
+          },
+          "jump_15m_pct": {
+            "$ref": "#/$defs/decimal"
+          }
+        }
+      }
+    },
+    "usd_bias": {
+      "enum": [
+        "BULLISH_USD",
+        "BEARISH_USD",
+        "NEUTRAL"
+      ]
+    },
+    "risk_sentiment": {
+      "enum": [
+        "RISK_ON",
+        "RISK_OFF",
+        "NEUTRAL"
+      ]
+    },
+    "shadow_stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "proposals_observed",
+        "would_pause_count",
+        "would_throttle_count",
+        "aligned_with_usd_bias",
+        "against_usd_bias"
+      ],
+      "properties": {
+        "proposals_observed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "would_pause_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "would_throttle_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "aligned_with_usd_bias": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "against_usd_bias": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "contracts": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source",
+          "contract_id",
+          "category",
+          "title",
+          "yes_prob",
+          "yes_pct",
+          "jump_15m_pct",
+          "shock_flag",
+          "consensus_tag",
+          "usd_effect",
+          "spread_pct",
+          "volume_usd",
+          "close_time"
+        ],
+        "properties": {
+          "source": {
+            "enum": [
+              "KALSHI",
+              "POLYMARKET"
+            ]
+          },
+          "contract_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "category": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "yes_prob": {
+            "$ref": "#/$defs/decimal"
+          },
+          "yes_pct": {
+            "$ref": "#/$defs/decimal"
+          },
+          "jump_15m_pct": {
+            "$ref": "#/$defs/decimal"
+          },
+          "shock_flag": {
+            "type": "boolean"
+          },
+          "consensus_tag": {
+            "enum": [
+              "CONSENSUS",
+              "ELEVATED",
+              "COIN_FLIP"
+            ]
+          },
+          "usd_effect": {
+            "enum": [
+              "HAWKISH_USD",
+              "DOVISH_USD",
+              "NEUTRAL"
+            ]
+          },
+          "spread_pct": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/decimal"
+              }
+            ]
+          },
+          "volume_usd": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/decimal"
+              }
+            ]
+          },
+          "close_time": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "maxLength": 48
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "decimal": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 31,
+      "pattern": "^-?(?:0|[1-9][0-9]{0,17})(?:\\.[0-9]{1,12})?$"
+    },
+    "sourceHealth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "contract_count",
+        "last_error"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "STANDBY",
+            "LIVE",
+            "OFFLINE",
+            "DISABLED"
+          ]
+        },
+        "contract_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_error": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "maxLength": 80
+            }
+          ]
+        }
+      }
+    }
+  }
+}
