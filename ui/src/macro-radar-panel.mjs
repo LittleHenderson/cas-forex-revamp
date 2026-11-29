@@ -40,6 +40,18 @@ export const STATIC_MACRO_RADAR = Object.freeze({
     alignedWithUsdBias: 0,
     againstUsdBias: 0,
   }),
+  aiUsage: Object.freeze({
+    activelyUsing: false,
+    activeWindowSeconds: 45,
+    totalUses: 0,
+    promptInjectionsCount: 0,
+    explainerReadsCount: 0,
+    lastUsedAt: null,
+    secondsSinceLastUse: null,
+    lastUsageKind: 'NONE',
+    lastUsageSymbol: null,
+    lastUsageSummary: 'Ready — light will blink automatically whenever the AI reads Kalshi & Polymarket.',
+  }),
   contracts: Object.freeze([]),
 });
 
@@ -158,6 +170,29 @@ export function normalizeMacroRadar(raw) {
       jump15mPct: safeDecStr(s.jump_15m_pct ?? s.jump15mPct, '0.00'),
     }));
 
+  const rawUsage = raw.ai_usage ?? raw.aiUsage ?? {};
+  const rawSecUse = rawUsage.seconds_since_last_use ?? rawUsage.secondsSinceLastUse;
+  const secondsSinceLastUse = (typeof rawSecUse === 'number' && Number.isFinite(rawSecUse) && rawSecUse >= 0)
+    ? Math.trunc(rawSecUse)
+    : null;
+  const rawKind = String(rawUsage.last_usage_kind ?? rawUsage.lastUsageKind ?? 'NONE').trim().toUpperCase();
+  const validKinds = ['NONE', 'MARKET_SCAN_WEATHER', 'TRADE_PROPOSAL_CHECK', 'AI_MODEL_ANALYSIS', 'DIAL_RISK_GUARD', 'VOICE_EXPLAINER'];
+  const lastUsageKind = validKinds.includes(rawKind) ? rawKind : 'NONE';
+  const rawSym = rawUsage.last_usage_symbol ?? rawUsage.lastUsageSymbol;
+  const lastUsageSymbol = rawSym ? String(rawSym).trim().toUpperCase().slice(0, 24) : null;
+  const aiUsage = {
+    activelyUsing: Boolean(rawUsage.actively_using ?? rawUsage.activelyUsing),
+    activeWindowSeconds: Math.max(5, safeInt(rawUsage.active_window_seconds ?? rawUsage.activeWindowSeconds, 45)),
+    totalUses: safeInt(rawUsage.total_uses ?? rawUsage.totalUses, 0),
+    promptInjectionsCount: safeInt(rawUsage.prompt_injections_count ?? rawUsage.promptInjectionsCount, 0),
+    explainerReadsCount: safeInt(rawUsage.explainer_reads_count ?? rawUsage.explainerReadsCount, 0),
+    lastUsedAt: rawUsage.last_used_at ?? rawUsage.lastUsedAt ? String(rawUsage.last_used_at ?? rawUsage.lastUsedAt).slice(0, 40) : null,
+    secondsSinceLastUse,
+    lastUsageKind,
+    lastUsageSymbol,
+    lastUsageSummary: String(rawUsage.last_usage_summary ?? rawUsage.lastUsageSummary ?? STATIC_MACRO_RADAR.aiUsage.lastUsageSummary).slice(0, 240),
+  };
+
   const rawSources = raw.sources && typeof raw.sources === 'object' ? raw.sources : {};
   return {
     schema: MACRO_RADAR_SCHEMA,
@@ -189,6 +224,7 @@ export function normalizeMacroRadar(raw) {
     usdBias,
     riskSentiment,
     shadowStats,
+    aiUsage,
     contracts,
   };
 }
@@ -257,6 +293,27 @@ function usdEffectPlainMeta(eff) {
   return { cls: 'mr-usd-flat', label: 'Neutral' };
 }
 
+export function renderMacroAiBeaconPill(rawModel, { compact = false } = {}) {
+  const model = normalizeMacroRadar(rawModel);
+  const usage = model.aiUsage;
+  const isUsing = Boolean(usage.activelyUsing && model.enabled && model.fresh);
+  const isReady = Boolean(!isUsing && model.enabled && model.fresh);
+  const stateKey = isUsing ? 'active' : (isReady ? 'ready' : 'standby');
+  const stateCls = isUsing ? 'is-using' : (isReady ? 'is-ready' : 'is-standby');
+  const dotCls = isUsing ? 'is-blinking' : (isReady ? 'is-idle' : 'is-off');
+  const titleAttr = esc(usage.lastUsageSummary);
+  if (compact) {
+    const label = isUsing
+      ? 'AI USING KALSHI / POLY'
+      : (isReady ? 'KALSHI / POLY: READY' : 'KALSHI / POLY: STANDBY');
+    return `<div class="live-feed-mr-pill ${stateCls}" data-mr-top-beacon="${stateKey}" title="${titleAttr}"><span class="mr-beacon-dot ${dotCls}" aria-hidden="true"></span><span>${label}</span></div>`;
+  }
+  const label = isUsing
+    ? 'AI USING KALSHI &amp; POLYMARKET'
+    : (isReady ? 'AI RADAR READY' : 'AI RADAR STANDBY');
+  return `<span class="mr-pill mr-beacon-pill ${stateCls}" data-mr-ai-beacon="${stateKey}" title="${titleAttr}"><span class="mr-beacon-dot ${dotCls}" aria-hidden="true"></span><span>${label}</span></span>`;
+}
+
 function sourceStatusClass(status) {
   if (status === 'LIVE') return 'mr-src-live';
   if (status === 'OFFLINE') return 'mr-src-offline';
@@ -278,9 +335,27 @@ function renderMacroRadarZones(model) {
   const pSrc = model.sources.polymarket;
   const ageText = model.ageSeconds !== null ? `${model.ageSeconds}s ago` : 'awaiting first read';
 
+  const beaconPillHtml = renderMacroAiBeaconPill(model, { compact: false });
+  const usage = model.aiUsage;
+  const isUsing = Boolean(usage.activelyUsing && model.enabled && model.fresh);
+  const beaconStripCls = isUsing ? 'is-using' : (model.enabled && model.fresh ? 'is-ready' : 'is-standby');
+  const beaconDotCls = isUsing ? 'is-blinking' : (model.enabled && model.fresh ? 'is-idle' : 'is-off');
+  const beaconPrefix = isUsing ? 'LIVE AI ANALYSIS:' : 'AI RADAR STATUS:';
+  const usageStatsText = `${usage.totalUses} AI uses (${usage.promptInjectionsCount} model prompts · ${usage.explainerReadsCount} Voice Explainer reads)`;
+
   const headerBadgesHtml = `<div class="mr-header-badges">
+    ${beaconPillHtml}
     <span class="mr-pill ${badge.cls}" data-mr-weather="${esc(model.weatherLevel)}">${esc(badge.label)}</span>
     <span class="mr-pill ${modeCls}" data-mr-mode="${esc(model.enforcementMode)}">${esc(modeLabel)}</span>
+  </div>`;
+
+  const aiUsageStripHtml = `<div class="mr-ai-usage-strip ${beaconStripCls}" data-mr-usage-state="${isUsing ? 'active' : 'idle'}">
+    <div class="mr-ai-usage-left">
+      <span class="mr-beacon-dot ${beaconDotCls}" aria-hidden="true"></span>
+      <strong>${beaconPrefix}</strong>
+      <span>${esc(usage.lastUsageSummary)}</span>
+    </div>
+    <span class="mr-ai-usage-count">${esc(usageStatsText)}</span>
   </div>`;
 
   const summaryHtml = `<p class="mr-summary-line">${esc(model.weatherSummary)}</p>
@@ -348,7 +423,7 @@ function renderMacroRadarZones(model) {
     </table></div>`;
   }
 
-  return { headerBadgesHtml, summaryHtml, controlsHtml, tableHtml };
+  return { headerBadgesHtml, aiUsageStripHtml, summaryHtml, controlsHtml, tableHtml };
 }
 
 export function renderMacroWeatherRadarPanel(rawModel) {
@@ -362,6 +437,7 @@ export function renderMacroWeatherRadarPanel(rawModel) {
       </div>
       <div data-mr-slot="header-badges">${zones.headerBadgesHtml}</div>
     </div>
+    <div data-mr-slot="ai-usage">${zones.aiUsageStripHtml}</div>
     <div data-mr-slot="summary">${zones.summaryHtml}</div>
     <div data-mr-slot="controls">${zones.controlsHtml}</div>
     <div data-mr-slot="contracts">${zones.tableHtml}</div>
@@ -379,6 +455,7 @@ export function patchMacroWeatherRadarPanelInPlace(panelEl, rawModel) {
 
   const slotMap = [
     ['header-badges', zones.headerBadgesHtml],
+    ['ai-usage', zones.aiUsageStripHtml],
     ['summary', zones.summaryHtml],
     ['controls', zones.controlsHtml],
     ['contracts', zones.tableHtml],
@@ -523,4 +600,109 @@ export const MACRO_RADAR_CSS_SNIPPET = `
 .mr-num-cell { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .mr-jump-shock { color: #fb923c; font-weight: 700; }
 .mr-jump-calm { opacity: 0.8; }
+/* Blinking AI-Using-Kalshi/Polymarket Indicator Beacon */
+@keyframes mrAiBeaconBlink {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.85), 0 0 10px rgba(52, 211, 153, 0.9);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.86);
+    box-shadow: 0 0 0 7px rgba(52, 211, 153, 0), 0 0 4px rgba(52, 211, 153, 0.35);
+  }
+}
+.mr-beacon-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.mr-beacon-dot.is-blinking {
+  background: #34d399;
+  animation: mrAiBeaconBlink 1.15s ease-in-out infinite;
+}
+.mr-beacon-dot.is-idle {
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.45);
+}
+.mr-beacon-dot.is-off {
+  background: #64748b;
+  opacity: 0.65;
+}
+.mr-beacon-pill {
+  gap: 0.45rem;
+}
+.mr-beacon-pill.is-using {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.65);
+}
+.mr-beacon-pill.is-ready {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.36);
+}
+.mr-beacon-pill.is-standby {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  border-color: rgba(148, 163, 184, 0.28);
+}
+.mr-ai-usage-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.55rem;
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.55rem;
+  font-size: 0.8rem;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.03);
+}
+.mr-ai-usage-strip.is-using {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.12);
+}
+.mr-ai-usage-left {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.mr-ai-usage-count {
+  font-size: 0.74rem;
+  opacity: 0.8;
+  white-space: nowrap;
+}
+.live-feed-mr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--line, rgba(96, 165, 250, 0.25));
+  color: var(--muted, #8fa3bf);
+  font-size: 0.74rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.live-feed-mr-pill.is-using {
+  border-color: rgba(52, 211, 153, 0.65);
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+}
+.live-feed-mr-pill.is-ready {
+  border-color: rgba(56, 189, 248, 0.4);
+  color: #7dd3fc;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mr-beacon-dot.is-blinking {
+    animation: none;
+    box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.45);
+  }
+}
 `;

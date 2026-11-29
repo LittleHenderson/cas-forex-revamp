@@ -4312,6 +4312,17 @@ class AutonomousAiTrader:
                 self._append_journal_cycle(report)
                 return report
 
+            macro_radar_scan = getattr(self, "_macro_radar", None)
+            if macro_radar_scan is not None and not fast_tick:
+                scan_snap = macro_radar_scan.snapshot(now=ts)
+                if scan_snap.get("enabled") and scan_snap.get("fresh"):
+                    scan_sym = str(self._top_watch_symbol or (EXPANDED_MARKETS[0] if EXPANDED_MARKETS else "EURUSD"))
+                    macro_radar_scan.record_ai_usage(
+                        usage_kind="MARKET_SCAN_WEATHER",
+                        symbol=scan_sym,
+                        detail=f"Checked {scan_snap['weather_level']} ({scan_snap['usd_bias']}) across {len(markets)} markets",
+                        now=ts,
+                    )
             setup = self._assess_setup_and_pyramid(
                 markets,
                 quotes_map=quotes_map,
@@ -4920,6 +4931,12 @@ class AutonomousAiTrader:
                         "uncertainty_level": m_prompt["uncertainty_level"],
                         "max_odds_jump_pct": m_prompt["max_odds_jump_pct"],
                     }
+                    macro_radar_prompt.record_ai_usage(
+                        usage_kind="AI_MODEL_ANALYSIS",
+                        symbol=sym,
+                        detail=f"Injected Kalshi & Polymarket {m_prompt['weather_level']} / {m_prompt['usd_bias']} into {active_id}",
+                        now=ts,
+                    )
             if self._adaptive_lab is not None and "qwen3" not in active_id.lower():
                 sess_reg_prompt = (
                     lab_dec.snapshot.session_region

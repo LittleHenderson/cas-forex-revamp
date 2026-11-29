@@ -31,7 +31,8 @@
     "usd_bias",
     "risk_sentiment",
     "shadow_stats",
-    "contracts"
+    "contracts",
+    "ai_usage"
   ],
   "properties": {
     "schema": {
@@ -352,6 +353,94 @@
               }
             ]
           }
+        }
+      }
+    },
+    "ai_usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "actively_using",
+        "active_window_seconds",
+        "total_uses",
+        "prompt_injections_count",
+        "explainer_reads_count",
+        "last_used_at",
+        "seconds_since_last_use",
+        "last_usage_kind",
+        "last_usage_symbol",
+        "last_usage_summary"
+      ],
+      "properties": {
+        "actively_using": {
+          "type": "boolean"
+        },
+        "active_window_seconds": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 3600
+        },
+        "total_uses": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "prompt_injections_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "explainer_reads_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "last_used_at": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 20,
+              "maxLength": 40
+            }
+          ]
+        },
+        "seconds_since_last_use": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 0
+            }
+          ]
+        },
+        "last_usage_kind": {
+          "enum": [
+            "NONE",
+            "MARKET_SCAN_WEATHER",
+            "TRADE_PROPOSAL_CHECK",
+            "AI_MODEL_ANALYSIS",
+            "DIAL_RISK_GUARD",
+            "VOICE_EXPLAINER"
+          ]
+        },
+        "last_usage_symbol": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 24
+            }
+          ]
+        },
+        "last_usage_summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
         }
       }
     }

@@ -2,6 +2,7 @@
 // Live Feed strip, Meta-Valve 0-100 semi-circle SVG gauge, Live AI Decision Console, and 20-Market Radar.
 // Strict CSP safe: zero direct markup mutation, zero inline styling attributes, zero network calls.
 import { ALL_WATCHLIST_MARKETS, INDEX_INSTRUMENTS, normalizePairSymbol } from './chart.mjs';
+import { resolveCockpitMacroRadar, renderMacroAiBeaconPill } from './macro-radar-panel.mjs';
 
 export const RADAR_FILTERS = Object.freeze(['all', 'active', 'held', 'indices', 'forex']);
 
@@ -282,7 +283,8 @@ export function renderLiveFeedStrip(state) {
     items.push('<span class="live-feed-item"><strong class="live-feed-tag tag-warn">STANDBY</strong><span>Disconnected preview — unlock Live Cockpit to stream live trades and AI checks.</span></span>');
   }
 
-  return `<section class="tactical-live-feed" data-tactical-live-feed="true" aria-label="Live trading feed"><div class="live-feed-badge ${connected ? 'is-live' : 'is-standby'}"><span class="live-feed-dot" aria-hidden="true"></span><span>${connected ? 'LIVE FEED' : 'STANDBY'}</span></div><div class="live-feed-items">${items.join('')}</div><div class="live-feed-tg-pill ${tg.status === 'ACTIVE' ? 'is-active' : 'is-standby'}"><span>TELEGRAM: ${esc(tg.status)}</span></div></section>`;
+  const mrBeaconHtml = renderMacroAiBeaconPill(resolveCockpitMacroRadar(state), { compact: true });
+  return `<section class="tactical-live-feed" data-tactical-live-feed="true" aria-label="Live trading feed"><div class="live-feed-badge ${connected ? 'is-live' : 'is-standby'}"><span class="live-feed-dot" aria-hidden="true"></span><span>${connected ? 'LIVE FEED' : 'STANDBY'}</span></div><div class="live-feed-items">${items.join('')}</div>${mrBeaconHtml}<div class="live-feed-tg-pill ${tg.status === 'ACTIVE' ? 'is-active' : 'is-standby'}"><span>TELEGRAM: ${esc(tg.status)}</span></div></section>`;
 }
 
 export function renderTacticalValveHud(state) {

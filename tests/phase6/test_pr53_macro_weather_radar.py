@@ -459,5 +459,48 @@ class TestPr53MacroWeatherRadar(unittest.TestCase):
                 srv.stop()
 
 
+    def test_ai_usage_blinking_beacon_tracks_real_usage_and_expires_after_window(self) -> None:
+        t0 = datetime(2026, 11, 29, 9, 0, 0, tzinfo=timezone.utc)
+        clock_state = {"now": t0}
+        radar = MacroWeatherRadar(
+            transport=_make_stub_transport("0.9350", "0.9450"),
+            active_usage_window_seconds=45,
+            clock=lambda: clock_state["now"],
+        )
+        # Before refresh: cannot falsely claim actively_using
+        self.assertIs(radar.record_ai_usage(usage_kind="MARKET_SCAN_WEATHER", symbol="EURUSD", now=t0), False)
+        s_init = radar.snapshot(now=t0)
+        self.assertEqual(list(MACRO_VALIDATOR.iter_errors(s_init)), [])
+        self.assertIs(s_init["ai_usage"]["actively_using"], False)
+        self.assertEqual(s_init["ai_usage"]["total_uses"], 0)
+
+        # After refresh, still False until AI actually reads/uses it
+        s_ref = radar.refresh(now=t0)
+        self.assertIs(s_ref["ai_usage"]["actively_using"], False)
+
+        # AI uses Kalshi & Polymarket for market scan + model analysis + Voice Explainer
+        self.assertIs(radar.record_ai_usage(usage_kind="MARKET_SCAN_WEATHER", symbol="EURUSD", now=t0 + timedelta(seconds=2)), True)
+        self.assertIs(radar.record_ai_usage(usage_kind="AI_MODEL_ANALYSIS", symbol="XAUUSD", now=t0 + timedelta(seconds=5)), True)
+        self.assertIs(radar.record_ai_usage(usage_kind="VOICE_EXPLAINER", now=t0 + timedelta(seconds=7)), True)
+        s_act = radar.snapshot(now=t0 + timedelta(seconds=10))
+        self.assertEqual(list(MACRO_VALIDATOR.iter_errors(s_act)), [])
+        self.assertIs(s_act["ai_usage"]["actively_using"], True)
+        self.assertEqual(s_act["ai_usage"]["total_uses"], 3)
+        self.assertEqual(s_act["ai_usage"]["prompt_injections_count"], 1)
+        self.assertEqual(s_act["ai_usage"]["explainer_reads_count"], 1)
+        self.assertEqual(s_act["ai_usage"]["seconds_since_last_use"], 3)
+        self.assertEqual(s_act["ai_usage"]["last_usage_kind"], "VOICE_EXPLAINER")
+
+        # After 46 seconds with no new AI usage: blinking beacon honestly turns OFF
+        s_exp = radar.snapshot(now=t0 + timedelta(seconds=54))
+        self.assertIs(s_exp["ai_usage"]["actively_using"], False)
+        self.assertEqual(s_exp["ai_usage"]["seconds_since_last_use"], 47)
+
+        # When disabled by owner: blinking beacon stays OFF even within window
+        radar.record_ai_usage(usage_kind="AI_MODEL_ANALYSIS", symbol="NAS100", now=t0 + timedelta(seconds=55))
+        radar.set_enabled(False, actor="owner")
+        s_off = radar.snapshot(now=t0 + timedelta(seconds=56))
+        self.assertIs(s_off["ai_usage"]["actively_using"], False)
+
 if __name__ == "__main__":
     unittest.main()
