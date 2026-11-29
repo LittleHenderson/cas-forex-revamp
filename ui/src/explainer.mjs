@@ -106,7 +106,7 @@ function scalar(value, fallback = 'Unknown') {
 
 function localExplanation(topic, context) {
   const p = context.projection;
-  const route = ['operate', 'review', 'setup'].includes(context.route) ? context.route : 'operate';
+  const route = ['operate', 'review', 'setup', 'learn'].includes(context.route) ? context.route : 'operate';
   if (topic === 'controls') {
     return 'Pause stops admission of new risk; it does not grant management permission. Stop also blocks automation admission, but does not close positions or establish that accepted orders have stopped. Close is a separate exact-target review and submission.\n\nOnly the existing workspace controls can prepare an authorized request. Acceptance is not an observed effect. Independent receipts and readback are still required. This guide sends no request.';
   }
@@ -128,6 +128,7 @@ function localExplanation(topic, context) {
     operate: 'Operate separates reported permissions, account amounts, position inventory, the latest proposal and unresolved effects. An amount or reference is shown only when the supplied snapshot contains it.',
     review: 'Review inspects supplied decisions and evidence. List and Atlas refer to the same records. A referenced receipt is not by itself an independently observed fill. Coverage and source checks remain visible.',
     setup: 'Setup shows the snapshot source, scope, theme and rehearsal readiness. Loading a file grants no permission and starts no worker. Resume and Close remain separate actions with their own checks.',
+    learn: 'Learn is the read-only CAS FOREX Beginner Academy and 10-Episode Video Walkthrough Hub. It teaches every screen, button, safety brake, and risk dial concept in plain English without sending any trading commands.',
   };
   return `${descriptions[route]}\n\nSource: ${scalar(context.source, 'No valid source')}. Run: ${scalar(p.scope?.run_id)}. State: ${scalar(p.state_id)}.\n\nThis is authored, deterministic UI guidance about the supplied read. It is not model output, a live venue observation or trading advice.`;
 }

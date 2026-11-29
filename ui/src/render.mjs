@@ -45,6 +45,10 @@ import {
   renderAiStrategyLabPanel,
 } from './ai-strategy-lab-panel.mjs';
 import {
+  createDefaultLearnState,
+  renderLearnGuidePage,
+} from './learn-guide.mjs';
+import {
   STATIC_MACRO_RADAR,
   normalizeMacroRadar,
   resolveCockpitMacroRadar,
@@ -419,8 +423,13 @@ export function renderBrokerRoutingPanel(routing) {
 
 export function renderApp(state, now = Date.now(), monotonicNow = globalThis.performance?.now?.() ?? null) {
   const projection = state.projection;
-  const page = ['operate', 'review', 'setup'].includes(state.route) ? state.route : 'operate';
-  const titles = { operate: ['YOUR WORKSPACE', 'Operate'], review: ['DECISIONS & EVIDENCE', 'Review'], setup: ['SOURCE & PREFERENCES', 'Setup'] };
+  const page = ['operate', 'review', 'setup', 'learn'].includes(state.route) ? state.route : 'operate';
+  const titles = {
+    operate: ['YOUR WORKSPACE', 'Operate'],
+    review: ['DECISIONS & EVIDENCE', 'Review'],
+    setup: ['SOURCE & PREFERENCES', 'Setup'],
+    learn: ['HOW-TO & VIDEO ACADEMY', 'Learn'],
+  };
   const age = displayFreshness(state, { wallNow: now, monotonicNow });
   const sourceLabel = state.source === 'scoped simulator' ? 'Scoped simulator' : state.source === 'shared fixture' ? 'Shared fixture' : state.source === 'local snapshot' ? 'Local snapshot' : state.source === 'historical snapshot' ? 'Historical snapshot' : 'No valid source';
   const isLiveArmed = state.brokerRouting?.executionMode === 'LIVE' && state.brokerRouting?.liveArmed === true;
@@ -456,7 +465,7 @@ export function renderApp(state, now = Date.now(), monotonicNow = globalThis.per
     ? 'Authenticated cloud stream attached. Every trade still requires 161-parameter ForexMetaValveGate clearance and independent venue receipts.'
     : (state.transport?.attached ? 'Acceptance is not an effect. Pause and Stop do not close positions or cancel accepted protective stops.' : 'No commands can be sent from this workspace. Effects and permissions need independent receipts.');
   return `<div class="shell"><aside class="sidebar"><a class="brand" href="#operate" aria-label="CAS Forex personal cockpit"><span class="brand-symbol" aria-hidden="true"><span class="brand-line"></span><span class="brand-line brand-line-short"></span></span><span>CAS<span class="brand-caption">FOREX</span></span></a>
-    <nav aria-label="Primary">${[['operate', '01', 'Operate'], ['review', '02', 'Review'], ['setup', '03', 'Setup']].map(([key, number, label]) => `<a href="#${key}" class="nav-link${page === key ? ' active' : ''}" ${page === key ? 'aria-current="page"' : ''}><span class="nav-number" aria-hidden="true">${number}</span>${label}<span class="nav-arrow" aria-hidden="true">↗</span></a>`).join('')}</nav>
+    <nav aria-label="Primary">${[['operate', '01', 'Operate'], ['review', '02', 'Review'], ['setup', '03', 'Setup'], ['learn', '04', 'Learn']].map(([key, number, label]) => `<a href="#${key}" class="nav-link${page === key ? ' active' : ''}" ${page === key ? 'aria-current="page"' : ''}><span class="nav-number" aria-hidden="true">${number}</span>${label}<span class="nav-arrow" aria-hidden="true">↗</span></a>`).join('')}</nav>
     <div class="sidebar-foot"><span class="status-dot${state.liveStreamConnected ? '' : ' warning'}" aria-hidden="true"></span><strong>${state.liveStreamConnected ? 'Connected · Live 24/7 Cloud' : 'Disconnected'}</strong><p>${state.liveStreamConnected ? (isLiveArmed ? 'LIVE real-money armed' : 'Live cloud stream attached') : (state.transport?.attached ? 'Scoped simulator only' : 'No execution transport')}</p><span class="version">COCKPIT / 0.1</span></div></aside>
     <div class="workspace"><header class="topbar"><span class="breadcrumb">CAS Forex <span>/</span> ${e(titles[page][1])}</span><div class="topbar-actions">${execModeBadge}${sessionScopeBadge}${pairQrBtn}${tag(sourceLabel)}${state.transport?.attached ? button('Read state', 'data-read-transport="true"', 'button-small') : ''}${button('Toggle theme', 'data-theme-toggle="true"', 'theme-toggle')}</div></header>${renderLiveFeedStrip(state)}
     <main id="main" tabindex="-1"><div class="page-heading"><div><p class="eyebrow">${titles[page][0]}</p><h1>${titles[page][1]}</h1></div><div class="freshness" data-clock-basis="${age.clock_basis}" data-read-invalidated="${age.invalidated}"><span class="status-dot ${age.tone === 'warning' ? 'warning' : ''}" aria-hidden="true"></span><strong>${e(age.label)}</strong><span>${e(age.detail)}</span>${projection?.observed_at ? `<time datetime="${e(projection.observed_at)}">${e(projection.observed_at)}</time>` : ''}</div></div>
@@ -466,7 +475,7 @@ export function renderApp(state, now = Date.now(), monotonicNow = globalThis.per
     ${renderBankedProfitsHeroBanner(state)}
     ${page !== 'operate' || !projection ? directControls(state.transport) : ''}${transportStatus(state.transport)}
     ${state.error ? `<section class="load-error" role="alert"><h2>Snapshot unavailable</h2><p>${e(state.error)}</p><p>No prior snapshot is shown as current. Controls remain unavailable.</p>${button('Open Setup', 'data-route="setup"')}</section>` : ''}
-    ${page === 'setup' ? setup(projection, state) : projection ? (page === 'review' ? review(projection, state) : operate(projection, state)) : `<section class="panel positions-panel" aria-label="Unobserved inventory">${empty('Inventory unknown', state.loading ? 'Reading shared source; no venue inventory observed.' : 'No valid snapshot. Open Setup to read a disconnected source.', '?')}</section>`}
+    ${page === 'learn' ? renderLearnGuidePage(state) : page === 'setup' ? setup(projection, state) : projection ? (page === 'review' ? review(projection, state) : operate(projection, state)) : `<section class="panel positions-panel" aria-label="Unobserved inventory">${empty('Inventory unknown', state.loading ? 'Reading shared source; no venue inventory observed.' : 'No valid snapshot. Open Setup to read a disconnected source.', '?')}</section>`}
     <footer class="footer"><span>Local UI observation · ${e(projection?.recovery ?? 'UNOBSERVED')}</span><span>Build & runtime verification: NOT_RUN</span></footer></main></div></div>`;
 }
 
@@ -489,4 +498,4 @@ export function renderPreparedClose(transport) {
   const canRead = transport?.attached && close?.submitted && preview && !['PREPARING', 'REVIEW_REQUIRED', 'PREPARATION_FAILED', 'CHECKING', 'REQUESTING', 'READING'].includes(close.status);
   return `<div class="dialog-heading"><p class="eyebrow">EXACT TARGET / OWNER REVIEW</p><h2 id="dialog-title">Reviewed Close</h2></div><div role="status"><strong>${e(close?.status ?? 'Unavailable')}</strong><p>${e(close?.reason ?? 'No target prepared.')}</p></div>${preview ? `<dl class="metadata">${meta('Account / run', `${preview.scope.account_id} / ${preview.scope.run_id}`)}${meta('Source state', intent.source_state.state_id)}${meta('Position / version', `${intent.target_id} / ${intent.target_version}`)}${meta('Instrument', intent.instrument_id)}${meta('Exact quantity', `${intent.quantity} BASE_UNITS`)}${meta('Owner request', preview.owner_request_id)}${meta('Command ID', preview.command_id)}${meta('Intent SHA-256', preview.intent_sha256)}${meta('Expires at (simulator)', preview.expires_at)}</dl><details><summary>Full exact intent</summary><pre>${e(JSON.stringify(intent, null, 2))}</pre></details>` : ''}${q ? `<h3>Independent receipt / cumulative base units</h3><dl class="metadata">${Object.entries(q).map(([key, value]) => meta(key, value)).join('')}${meta('Receipt ID', close.observation.receipt.receipt_id)}${meta('Observed at', close.observation.receipt.observed_at)}</dl>` : '<p class="quiet-note">No independent filled quantity established for this request.</p>'}<p class="quiet-note">Close does not resume automation. Partial fills and cancelled remainders stay separate.</p><div class="dialog-actions">${button('Back', 'data-dialog-close="true"')}${button('Request reviewed Close', `data-submit-close="${e(preview?.preview_id ?? '')}" ${transport?.attached && close?.status === 'REVIEW_REQUIRED' ? '' : 'disabled'}`, 'button-primary')}${canRead ? button('Read venue receipt', 'data-read-close="true"') : ''}</div>${modalInterruption(transport)}`;
 }
-export { renderLiveFeedStrip, renderTacticalValveHud, renderMarketRadarTable, computeValveHudModel, renderAiOverseerPanel, renderAiModelCatalogPanel, renderBankedProfitsHeroBanner, renderAiTopSwitcherBar, renderEquityAndAnalyticsSection, renderParallelTiersSection, renderLiveFundingPanel, renderMasterAggressionDial, renderCompoundingAndHouseMoneyPanel, renderOptionBDemoPanel, renderDemoHighGrowthPanel, resolveCockpitDemoHighGrowth, renderAiStrategyLabPanel, resolveCockpitAiStrategyLab, renderMacroWeatherRadarPanel, resolveCockpitMacroRadar };
+export { renderLiveFeedStrip, renderTacticalValveHud, renderMarketRadarTable, computeValveHudModel, renderAiOverseerPanel, renderAiModelCatalogPanel, renderBankedProfitsHeroBanner, renderAiTopSwitcherBar, renderEquityAndAnalyticsSection, renderParallelTiersSection, renderLiveFundingPanel, renderMasterAggressionDial, renderCompoundingAndHouseMoneyPanel, renderOptionBDemoPanel, renderDemoHighGrowthPanel, resolveCockpitDemoHighGrowth, renderAiStrategyLabPanel, resolveCockpitAiStrategyLab, renderLearnGuidePage, createDefaultLearnState, renderMacroWeatherRadarPanel, resolveCockpitMacroRadar };

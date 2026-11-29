@@ -89,6 +89,10 @@ import {
   patchAiStrategyLabPanelInPlace,
 } from './ai-strategy-lab-panel.mjs';
 import {
+  LEARN_EPISODES,
+  createDefaultLearnState,
+} from './learn-guide.mjs';
+import {
   STATIC_MACRO_RADAR,
   normalizeMacroRadar,
   resolveCockpitMacroRadar,
@@ -234,6 +238,7 @@ let state = {
   optionBDemo: STATIC_OPTION_B_DEMO,
   demoHighGrowth: STATIC_DEMO_HIGH_GROWTH,
   aiStrategyLab: STATIC_AI_STRATEGY_LAB,
+  learnGuide: createDefaultLearnState(),
   macroRadar: STATIC_MACRO_RADAR,
   unlockDraft: '',
   unlockKeyVisible: false,
@@ -250,7 +255,7 @@ let state = {
 
 function routeFromHash() {
   const route = window.location.hash.slice(1);
-  return ['operate', 'review', 'setup'].includes(route) ? route : 'operate';
+  return ['operate', 'review', 'setup', 'learn'].includes(route) ? route : 'operate';
 }
 
 function isInteractiveFormActive() {
@@ -1107,6 +1112,7 @@ async function pollLiveCockpitState() {
     syncCompoundingDom();
     syncOptionBDemoDom();
     syncDemoHighGrowthDom();
+    syncMacroRadarDom();
     const curFeed = root.querySelector('[data-tactical-live-feed="true"]');
     if (curFeed) {
       const nxtFeed = new DOMParser().parseFromString(renderLiveFeedStrip(state), 'text/html').body.firstElementChild;
@@ -2363,6 +2369,79 @@ root.addEventListener('click', (event) => {
   if (target.dataset.inspectTrade) {
     state.inspectedTradeIdx = Math.max(0, Number(target.dataset.inspectTrade) || 0);
     rerenderAnalyticsInPlace(`[data-inspect-trade="${state.inspectedTradeIdx}"]`);
+    return;
+  }
+  if (target.dataset.learnEp) {
+    state.learnGuide = { ...state.learnGuide, activeEpisodeId: target.dataset.learnEp };
+    render();
+    root.querySelector(`[data-learn-ep="${target.dataset.learnEp}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.dataset.learnToggleScript) {
+    state.learnGuide = { ...state.learnGuide, showFullScript: !state.learnGuide.showFullScript };
+    render();
+    root.querySelector('[data-learn-toggle-script="true"]')?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.dataset.learnGlossary) {
+    state.learnGuide = { ...state.learnGuide, glossaryCategory: target.dataset.learnGlossary };
+    render();
+    root.querySelector(`[data-learn-glossary="${target.dataset.learnGlossary}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.dataset.learnCheck) {
+    const cid = target.dataset.learnCheck;
+    const prevMap = state.learnGuide?.checkedItems ?? {};
+    state.learnGuide = { ...state.learnGuide, checkedItems: { ...prevMap, [cid]: !prevMap[cid] } };
+    render();
+    root.querySelector(`[data-learn-check="${cid}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.dataset.learnDemoMode) {
+    state.learnGuide = { ...state.learnGuide, demoMarketMode: target.dataset.learnDemoMode };
+    render();
+    root.querySelector(`[data-learn-demo-mode="${target.dataset.learnDemoMode}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.dataset.learnDemoAi) {
+    state.learnGuide = { ...state.learnGuide, demoAiDiscretion: !state.learnGuide.demoAiDiscretion };
+    render();
+    root.querySelector('[data-learn-demo-ai="true"]')?.focus({ preventScroll: true });
+    return;
+  }
+  if (target.dataset.learnPrint) {
+    try { window.print?.(); } catch { /* Print dialog unavailable in headless tests. */ }
+    return;
+  }
+  if (target.dataset.learnSpeak) {
+    const epId = target.dataset.learnSpeak;
+    const synth = globalThis.speechSynthesis ?? null;
+    if (state.learnGuide.speakingEpisodeId === epId) {
+      try { synth?.cancel?.(); } catch { /* Ignore speech cancel failure. */ }
+      state.learnGuide = { ...state.learnGuide, speakingEpisodeId: null };
+      render();
+      return;
+    }
+    const ep = LEARN_EPISODES.find((x) => x.id === epId);
+    if (ep && synth && typeof globalThis.SpeechSynthesisUtterance === 'function') {
+      try {
+        synth.cancel();
+        const utter = new globalThis.SpeechSynthesisUtterance(ep.voiceover);
+        utter.rate = 0.96;
+        utter.onend = () => {
+          state.learnGuide = { ...state.learnGuide, speakingEpisodeId: null };
+          render();
+        };
+        state.learnGuide = { ...state.learnGuide, speakingEpisodeId: epId };
+        render();
+        synth.speak(utter);
+        announce(`Reading Episode ${ep.num} out loud.`);
+      } catch {
+        announce('Voice narration is unavailable in this browser.');
+      }
+    } else {
+      announce('Voice narration is unavailable in this browser.');
+    }
     return;
   }
   if (target.dataset.route) { window.location.hash = target.dataset.route; return; }
