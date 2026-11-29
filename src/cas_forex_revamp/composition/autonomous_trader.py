@@ -1332,7 +1332,7 @@ class AutonomousAiTrader:
 
     @property
     def macro_radar(self) -> MacroWeatherRadar | None:
-        return self._macro_radar
+        return getattr(self, "_macro_radar", None)
 
     def bind_option_b_demo(self, option_b_demo: Any | None) -> None:
         with self._lock:
@@ -1951,8 +1951,9 @@ class AutonomousAiTrader:
             drawdown_pct=dd_q,
             valve_score=v_score_dec,
         )
-        if self._macro_radar is not None:
-            msnap = self._macro_radar.snapshot()
+        macro_radar_obj = getattr(self, "_macro_radar", None)
+        if macro_radar_obj is not None:
+            msnap = macro_radar_obj.snapshot()
             m_cap = msnap.get("recommended_risk_cap_bps")
             if (
                 msnap.get("enabled")
@@ -4358,8 +4359,9 @@ class AutonomousAiTrader:
 
             sym, side, bid, ask, setup_note, regime_name, is_pyramid_add, parent_ticket, leg_index = setup
             macro_guard: dict[str, Any] | None = None
-            if self._macro_radar is not None:
-                macro_guard = self._macro_radar.observe_trade_proposal(
+            macro_radar_cyc = getattr(self, "_macro_radar", None)
+            if macro_radar_cyc is not None:
+                macro_guard = macro_radar_cyc.observe_trade_proposal(
                     symbol=sym,
                     side=side.value,
                     now=ts,
@@ -4906,8 +4908,9 @@ class AutonomousAiTrader:
                 "sl": decimal_text(sl_price),
                 "tp": decimal_text(tp_price),
             }
-            if self._macro_radar is not None and "qwen3" not in active_id.lower():
-                m_prompt = self._macro_radar.compact_summary(now=ts)
+            macro_radar_prompt = getattr(self, "_macro_radar", None)
+            if macro_radar_prompt is not None and "qwen3" not in active_id.lower():
+                m_prompt = macro_radar_prompt.compact_summary(now=ts)
                 if m_prompt.get("enabled") and m_prompt.get("fresh"):
                     fact_obj["macro_weather"] = {
                         "weather_level": m_prompt["weather_level"],
@@ -6455,8 +6458,9 @@ class AutonomousAiTrader:
                 focus_sym = str(self._top_watch_symbol or EXPANDED_MARKETS[0])
                 focus_status = f"SCANNING {len(EXPANDED_MARKETS)} MARKETS · Top Watch: {focus_sym}"
             self._current_focus_status = focus_status
-            if self._macro_radar is not None:
-                payload["macro_radar"] = self._macro_radar.compact_summary(now=ts)
+            macro_radar_snap = getattr(self, "_macro_radar", None)
+            if macro_radar_snap is not None:
+                payload["macro_radar"] = macro_radar_snap.compact_summary(now=ts)
             payload["telegram_alerts"] = (
                 self._telegram_notifier.snapshot()
                 if self._telegram_notifier is not None
