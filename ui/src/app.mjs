@@ -954,6 +954,11 @@ function syncMacroRadarDom(focusSelector = null) {
       panelEl.querySelector(focusSelector)?.focus({ preventScroll: true });
     }
   }
+  const curFeed = root.querySelector('[data-tactical-live-feed="true"]');
+  if (curFeed && typeof DOMParser !== 'undefined') {
+    const nxtFeed = new DOMParser().parseFromString(renderLiveFeedStrip(state), 'text/html').body.firstElementChild;
+    if (nxtFeed) curFeed.replaceWith(nxtFeed);
+  }
   restoreScrollPosition(scrollSnap);
 }
 

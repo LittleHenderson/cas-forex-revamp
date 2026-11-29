@@ -3232,6 +3232,18 @@ class LoopbackCockpitServer:
                     "aligned_with_usd_bias": 0,
                     "against_usd_bias": 0,
                 },
+                "ai_usage": {
+                    "actively_using": False,
+                    "active_window_seconds": 45,
+                    "total_uses": 0,
+                    "prompt_injections_count": 0,
+                    "explainer_reads_count": 0,
+                    "last_used_at": None,
+                    "seconds_since_last_use": None,
+                    "last_usage_kind": "NONE",
+                    "last_usage_symbol": None,
+                    "last_usage_summary": "Macro Weather Radar is standing by.",
+                },
                 "contracts": [],
             }
         else:
@@ -6345,6 +6357,11 @@ class LoopbackCockpitServer:
                             mr_ask = outer._resolve_macro_radar()
                             if mr_ask is not None:
                                 try:
+                                    if mr_ask.record_ai_usage(
+                                        usage_kind="VOICE_EXPLAINER",
+                                        detail="Live Kalshi & Polymarket odds read by Voice Explainer",
+                                    ):
+                                        outer.notify_stream_updated()
                                     ctx_summary["macro_radar"] = mr_ask.compact_summary()
                                 except Exception as exc_mr_ctx:
                                     outer._last_routing_error = type(exc_mr_ctx).__name__

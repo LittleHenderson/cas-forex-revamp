@@ -50,6 +50,16 @@ DEFAULT_SHOCK_THRESHOLD_PCT = Decimal("10.00")
 DEFAULT_SEVERE_SHOCK_THRESHOLD_PCT = Decimal("15.00")
 DEFAULT_STALE_AFTER_SECONDS = 600  # 10 minutes
 DEFAULT_REFRESH_INTERVAL_SECONDS = 60
+DEFAULT_AI_USAGE_ACTIVE_WINDOW_SECONDS = 45
+VALID_AI_USAGE_KINDS: frozenset[str] = frozenset(
+    {
+        "MARKET_SCAN_WEATHER",
+        "TRADE_PROPOSAL_CHECK",
+        "AI_MODEL_ANALYSIS",
+        "DIAL_RISK_GUARD",
+        "VOICE_EXPLAINER",
+    }
+)
 MAX_TRACKED_CONTRACTS = 128
 MAX_HISTORY_POINTS_PER_CONTRACT = 64
 MAX_SURFACED_CONTRACTS = 12
@@ -360,6 +370,7 @@ class MacroWeatherRadar:
         shock_threshold_pct: Decimal = DEFAULT_SHOCK_THRESHOLD_PCT,
         severe_shock_threshold_pct: Decimal = DEFAULT_SEVERE_SHOCK_THRESHOLD_PCT,
         stale_after_seconds: int = DEFAULT_STALE_AFTER_SECONDS,
+        active_usage_window_seconds: int = DEFAULT_AI_USAGE_ACTIVE_WINDOW_SECONDS,
         timeout_seconds: float = 8.0,
         max_wire_bytes: int = MAX_RADAR_WIRE_BYTES,
         transport: Callable[[str, float, int], bytes] | None = None,
@@ -384,6 +395,9 @@ class MacroWeatherRadar:
             Decimal(str(severe_shock_threshold_pct)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
         )
         self._stale_after_seconds = integer(stale_after_seconds, "stale_after_seconds", minimum=30)
+        self._active_usage_window_seconds = integer(
+            active_usage_window_seconds, "active_usage_window_seconds", minimum=5
+        )
         self._timeout_seconds = max(1.0, float(timeout_seconds))
         self._max_wire_bytes = integer(max_wire_bytes, "max_wire_bytes", minimum=1024)
         self._transport = transport
@@ -405,6 +419,13 @@ class MacroWeatherRadar:
         self._shadow_against_usd_bias: int = 0
         self._last_mode_updated_at: str | None = None
         self._last_mode_updated_by: str = "system_init"
+        self._ai_usage_count: int = 0
+        self._prompt_injections_count: int = 0
+        self._explainer_reads_count: int = 0
+        self._last_used_dt: datetime | None = None
+        self._last_usage_kind: str = "NONE"
+        self._last_usage_symbol: str | None = None
+        self._last_usage_detail: str | None = None
 
     @property
     def enforcement_mode(self) -> str:
@@ -692,6 +713,42 @@ class MacroWeatherRadar:
         delta_pct = (current_prob - baseline_prob) * Decimal("100")
         return delta_pct.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
+    def record_ai_usage(
+        self,
+        *,
+        usage_kind: str,
+        symbol: str | None = None,
+        detail: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Record a verified AI read/use of live Kalshi & Polymarket data for the blinking indicator."""
+        kind = str(usage_kind or "").strip().upper()
+        if kind not in VALID_AI_USAGE_KINDS:
+            raise ContractError(f"Unsupported AI usage kind {usage_kind!r}")
+        now_dt = now if now is not None else self._clock()
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_dt = now_dt.astimezone(timezone.utc)
+        clean_sym = _clean_text(symbol, 24).upper() if symbol else None
+        clean_det = _clean_text(detail, 180) if detail else None
+        with self._lock:
+            if not self._enabled or self._last_refresh_dt is None or not self._latest_quotes:
+                return False
+            age_s = int(max(0.0, (now_dt - self._last_refresh_dt).total_seconds()))
+            if age_s > self._stale_after_seconds:
+                return False
+            self._ai_usage_count += 1
+            if kind == "AI_MODEL_ANALYSIS":
+                self._prompt_injections_count += 1
+            elif kind == "VOICE_EXPLAINER":
+                self._explainer_reads_count += 1
+            self._last_used_dt = now_dt
+            self._last_usage_kind = kind
+            self._last_usage_symbol = clean_sym or None
+            self._last_usage_detail = clean_det or None
+            return True
+
     def observe_trade_proposal(
         self,
         *,
@@ -721,6 +778,13 @@ class MacroWeatherRadar:
         fresh = bool(snap["fresh"])
         active_enforced = bool(snap["enabled"]) and snap["enforcement_mode"] == ENFORCEMENT_MODE_ACTIVE_GUARD and fresh
 
+        if bool(snap["enabled"]) and fresh:
+            self.record_ai_usage(
+                usage_kind="TRADE_PROPOSAL_CHECK",
+                symbol=sym_up,
+                detail=f"Checked {sym_up} {side_up} vs {usd_bias} ({snap['weather_level']})",
+                now=now,
+            )
         with self._lock:
             self._shadow_proposals_observed += 1
             if fresh and adv == ADVISORY_PAUSE_NEW_ENTRIES:
@@ -959,8 +1023,53 @@ class MacroWeatherRadar:
                 "usd_bias": usd_bias,
                 "risk_sentiment": risk_sentiment,
                 "shadow_stats": shadow_stats,
+                "ai_usage": self._build_ai_usage_unlocked(now_dt=now_dt, enabled=enabled, fresh=fresh),
                 "contracts": contract_rows,
             }
+
+    def _build_ai_usage_unlocked(self, *, now_dt: datetime, enabled: bool, fresh: bool) -> dict[str, Any]:
+        sec_since: int | None = None
+        if self._last_used_dt is not None:
+            sec_since = int(max(0.0, (now_dt - self._last_used_dt).total_seconds()))
+        actively_using = bool(
+            enabled
+            and fresh
+            and sec_since is not None
+            and sec_since <= self._active_usage_window_seconds
+        )
+        kind_labels = {
+            "MARKET_SCAN_WEATHER": "live market scan",
+            "TRADE_PROPOSAL_CHECK": "trade idea check",
+            "AI_MODEL_ANALYSIS": "AI model decision prompt",
+            "DIAL_RISK_GUARD": "risk dial check",
+            "VOICE_EXPLAINER": "Voice Explainer answer",
+        }
+        if not enabled:
+            summary = "Macro Weather Radar is paused — AI is not reading Kalshi or Polymarket."
+        elif not fresh:
+            summary = "Waiting for fresh Kalshi & Polymarket odds before AI can use them."
+        elif actively_using and sec_since is not None:
+            k_lbl = kind_labels.get(self._last_usage_kind, "live analysis")
+            sym_part = f" on {self._last_usage_symbol}" if self._last_usage_symbol else ""
+            summary = f"AI actively using Kalshi & Polymarket ({k_lbl}{sym_part}, {sec_since}s ago)."
+        elif self._last_used_dt is not None and sec_since is not None:
+            k_lbl = kind_labels.get(self._last_usage_kind, "analysis")
+            sym_part = f" on {self._last_usage_symbol}" if self._last_usage_symbol else ""
+            summary = f"Standing by — last AI use was {sec_since}s ago ({k_lbl}{sym_part})."
+        else:
+            summary = "Ready — light will blink automatically whenever the AI reads Kalshi & Polymarket."
+        return {
+            "actively_using": actively_using,
+            "active_window_seconds": int(self._active_usage_window_seconds),
+            "total_uses": int(self._ai_usage_count),
+            "prompt_injections_count": int(self._prompt_injections_count),
+            "explainer_reads_count": int(self._explainer_reads_count),
+            "last_used_at": _iso_utc(self._last_used_dt) if self._last_used_dt is not None else None,
+            "seconds_since_last_use": sec_since,
+            "last_usage_kind": self._last_usage_kind,
+            "last_usage_symbol": self._last_usage_symbol,
+            "last_usage_summary": summary[:220],
+        }
 
     def compact_summary(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Compact float-free summary for AutonomousAiTrader status and Voice Explainer context."""
@@ -993,5 +1102,6 @@ class MacroWeatherRadar:
             "polymarket_status": snap["sources"]["polymarket"]["status"],
             "contract_count": len(snap["contracts"]),
             "shadow_stats": snap["shadow_stats"],
+            "ai_usage": snap["ai_usage"],
             "top_contracts": top_contracts,
         }

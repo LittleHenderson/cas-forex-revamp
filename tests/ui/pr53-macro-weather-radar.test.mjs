@@ -10,7 +10,9 @@ import {
   normalizeMacroRadar,
   resolveCockpitMacroRadar,
   renderMacroWeatherRadarPanel,
+  renderMacroAiBeaconPill,
 } from '../../ui/src/macro-radar-panel.mjs';
+import { renderLiveFeedStrip } from '../../ui/src/tactical-hud.mjs';
 import { renderApp } from '../../ui/src/render.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -177,4 +179,59 @@ test('PR #53: resolveCockpitMacroRadar integrates into renderApp and UI files ob
   assert.match(appTxt, /\/api\/macro-radar/);
   assert.match(appTxt, /data-mr-action|dataset\.mrAction/);
   assert.equal(typeof renderApp, 'function');
+});
+
+test('PR #56: blinking light indicator lights up ONLY when AI is actively using Kalshi & Polymarket', () => {
+  const activePayload = {
+    enabled: true,
+    fresh: true,
+    weather_level: 'CLEAR',
+    usd_bias: 'BULLISH_USD',
+    ai_usage: {
+      actively_using: true,
+      active_window_seconds: 45,
+      total_uses: 11,
+      prompt_injections_count: 4,
+      explainer_reads_count: 2,
+      last_used_at: '2026-11-29T09:00:05Z',
+      seconds_since_last_use: 3,
+      last_usage_kind: 'AI_MODEL_ANALYSIS',
+      last_usage_symbol: 'EURUSD',
+      last_usage_summary: 'AI actively using Kalshi & Polymarket (AI model decision prompt on EURUSD, 3s ago).',
+    },
+  };
+  const panelActive = renderMacroWeatherRadarPanel(activePayload);
+  assert.match(panelActive, /data-mr-ai-beacon="active"/);
+  assert.match(panelActive, /mr-beacon-dot is-blinking/);
+  assert.match(panelActive, /AI USING KALSHI &amp; POLYMARKET/);
+  assert.match(panelActive, /11 AI uses \(4 model prompts · 2 Voice Explainer reads\)/);
+  assert.doesNotMatch(panelActive, /\sstyle=/i);
+
+  const topStripActive = renderLiveFeedStrip({ macroRadar: activePayload });
+  assert.match(topStripActive, /data-mr-top-beacon="active"/);
+  assert.match(topStripActive, /mr-beacon-dot is-blinking/);
+  assert.match(topStripActive, /AI USING KALSHI \/ POLY/);
+
+  // Idle / ready state must NOT blink
+  const readyPayload = {
+    ...activePayload,
+    ai_usage: {
+      ...activePayload.ai_usage,
+      actively_using: false,
+      seconds_since_last_use: 90,
+      last_usage_summary: 'Standing by <script>xss()</script> — last AI use was 90s ago.',
+    },
+  };
+  const panelReady = renderMacroWeatherRadarPanel(readyPayload);
+  assert.match(panelReady, /data-mr-ai-beacon="ready"/);
+  assert.doesNotMatch(panelReady, /is-blinking/);
+  assert.doesNotMatch(panelReady, /<script>/i);
+
+  const topStripReady = renderLiveFeedStrip({ macroRadar: readyPayload });
+  assert.match(topStripReady, /data-mr-top-beacon="ready"/);
+  assert.doesNotMatch(topStripReady, /is-blinking/);
+
+  const compactOff = renderMacroAiBeaconPill({ enabled: false, fresh: false, ai_usage: { actively_using: true } }, { compact: true });
+  assert.match(compactOff, /data-mr-top-beacon="standby"/);
+  assert.doesNotMatch(compactOff, /is-blinking/);
 });

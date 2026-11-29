@@ -4317,3 +4317,109 @@ dialog pre { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-
 .mr-num-cell { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .mr-jump-shock { color: #fb923c; font-weight: 700; }
 .mr-jump-calm { opacity: 0.8; }
+
+/* Blinking AI-Using-Kalshi/Polymarket Indicator Beacon */
+@keyframes mrAiBeaconBlink {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.85), 0 0 10px rgba(52, 211, 153, 0.9);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.86);
+    box-shadow: 0 0 0 7px rgba(52, 211, 153, 0), 0 0 4px rgba(52, 211, 153, 0.35);
+  }
+}
+.mr-beacon-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.mr-beacon-dot.is-blinking {
+  background: #34d399;
+  animation: mrAiBeaconBlink 1.15s ease-in-out infinite;
+}
+.mr-beacon-dot.is-idle {
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.45);
+}
+.mr-beacon-dot.is-off {
+  background: #64748b;
+  opacity: 0.65;
+}
+.mr-beacon-pill {
+  gap: 0.45rem;
+}
+.mr-beacon-pill.is-using {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.65);
+}
+.mr-beacon-pill.is-ready {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.36);
+}
+.mr-beacon-pill.is-standby {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  border-color: rgba(148, 163, 184, 0.28);
+}
+.mr-ai-usage-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.55rem;
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.55rem;
+  font-size: 0.8rem;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.03);
+}
+.mr-ai-usage-strip.is-using {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.12);
+}
+.mr-ai-usage-left {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.mr-ai-usage-count {
+  font-size: 0.74rem;
+  opacity: 0.8;
+  white-space: nowrap;
+}
+.live-feed-mr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--line, rgba(96, 165, 250, 0.25));
+  color: var(--muted, #8fa3bf);
+  font-size: 0.74rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.live-feed-mr-pill.is-using {
+  border-color: rgba(52, 211, 153, 0.65);
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+}
+.live-feed-mr-pill.is-ready {
+  border-color: rgba(56, 189, 248, 0.4);
+  color: #7dd3fc;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mr-beacon-dot.is-blinking {
+    animation: none;
+    box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.45);
+  }
+}
