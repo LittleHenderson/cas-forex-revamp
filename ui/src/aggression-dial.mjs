@@ -953,6 +953,27 @@ function buildBaseToAiPillText(chosenProfile, targets) {
   return `Base ${chosenProfile.riskPctLabel} → AI ${targets.riskPctLabel}`;
 }
 
+function buildLiveRailLegendText(dial, chosenProfile, targets) {
+  const isShifted = dial.aiDiscretionEnabled && targets.riskBps !== dial.masterRiskBps;
+  if (!dial.aiDiscretionEnabled) {
+    return `Locked strictly to Your Saved Base (${chosenProfile.riskPctLabel} ${chosenProfile.label}) — AI Discretion OFF`;
+  }
+  if (!isShifted) {
+    return `White Knob = Your Saved Base (${chosenProfile.riskPctLabel} ${chosenProfile.label}) · Glowing Pointer = Live AI Risk (${targets.riskPctLabel} aligned)`;
+  }
+  const dirWord = targets.riskBps > dial.masterRiskBps ? 'boosted UP' : 'cooled DOWN';
+  return `White Knob = Your Saved Base (${chosenProfile.riskPctLabel} ${chosenProfile.label}) · Glowing Pointer = Live AI Risk Used Now (${targets.riskPctLabel} ${targets.label}, ${dirWord})`;
+}
+
+function swapDialPosClass(el, bps) {
+  if (!el?.classList) return;
+  const clamped = Math.max(MIN_RISK_BPS, Math.min(MAX_RISK_BPS, Number(bps) || MIN_RISK_BPS));
+  for (let b = MIN_RISK_BPS; b <= MAX_RISK_BPS; b += 1) {
+    el.classList.remove(`dial-pos-${b}`);
+  }
+  el.classList.add(`dial-pos-${clamped}`);
+}
+
 function buildMarketModeStatusText(dial, targets) {
   const modeLabel = MARKET_MODE_LABELS[dial.marketCondition] ?? 'Trend';
   if (!dial.aiDiscretionEnabled) {
@@ -1023,7 +1044,10 @@ export function renderMasterAggressionDial(state) {
   const presetsHtml = MASTER_PRESET_BUTTONS.map((preset) => {
     const p = RISK_BPS_PROFILES[preset.bps];
     const activeCls = dial.masterRiskBps === preset.bps ? ' is-active' : '';
-    return `<button type="button" class="dial-preset-btn ${esc(p.cssClass)}${activeCls}" data-dial-master-preset="${preset.bps}" aria-label="${esc(preset.label)}" aria-pressed="${dial.masterRiskBps === preset.bps ? 'true' : 'false'}"${disabledAttr}><span class="dial-preset-title">${esc(preset.title)}</span><span class="dial-preset-pct">${esc(preset.pct)}</span></button>`;
+    const isAiLivePreset = isShifted && targets.riskBps === preset.bps;
+    const aiLiveCls = isAiLivePreset ? ' is-ai-live' : '';
+    const aiTag = `<span class="dial-preset-ai-tag" data-dial-preset-ai-tag="${preset.bps}"${isAiLivePreset ? '' : ' hidden'}>AI LIVE</span>`;
+    return `<button type="button" class="dial-preset-btn ${esc(p.cssClass)}${activeCls}${aiLiveCls}" data-dial-master-preset="${preset.bps}" aria-label="${esc(preset.label)}" aria-pressed="${dial.masterRiskBps === preset.bps ? 'true' : 'false'}"${disabledAttr}><span class="dial-preset-title">${esc(preset.title)}</span><span class="dial-preset-pct">${esc(preset.pct)}</span>${aiTag}</button>`;
   }).join('');
 
   let confirmBannerHtml = '';
@@ -1085,8 +1109,16 @@ export function renderMasterAggressionDial(state) {
     </div>
 
     <div class="dial-slider-wrap">
+      <div class="dial-live-rail" data-dial-live-rail="true" aria-hidden="true">
+        <span class="dial-base-pin dial-pos-${dial.masterRiskBps}" data-dial-base-pin="true">BASE ${esc(chosenProfile.riskPctLabel)}</span>
+        <span class="dial-live-marker dial-pos-${targets.riskBps} ${esc(targets.cssClass)}${isShifted ? ' is-shifted' : ' is-locked'}" data-dial-live-marker="true" data-dial-live-bps="${targets.riskBps}">
+          <span class="dial-live-pill" data-dial-live-pill-text="true">${esc(isShifted ? `AI LIVE ${targets.riskPctLabel}` : `LOCKED ${targets.riskPctLabel}`)}</span>
+          <span class="dial-live-diamond"></span>
+        </span>
+      </div>
       <input type="range" class="dial-slider ${esc(chosenProfile.cssClass)}" min="${MIN_RISK_BPS}" max="${MAX_RISK_BPS}" step="${RISK_BPS_STEP}" value="${dial.masterRiskBps}" data-dial-master-slider="true" aria-label="Master trading risk per trade from 0.20% Safe to 1.00% Extreme High Risk in 0.01% steps"${disabledAttr}>
       <div class="dial-ticks" aria-hidden="true">${ticksHtml}</div>
+      <p class="dial-live-legend ${esc(targets.cssClass)}" data-dial-live-legend="true">${esc(buildLiveRailLegendText(dial, chosenProfile, targets))}</p>
     </div>
 
     <div class="dial-presets" role="group" aria-label="Quick aggression presets">${presetsHtml}</div>
@@ -1358,13 +1390,44 @@ export function patchMasterAggressionDialInPlace(root, nextState) {
     tickEl.classList?.toggle('is-ai-active', isShifted && tickBps === dial.effectiveRiskBps);
   }
 
+  const basePinEl = masterEl.querySelector?.('[data-dial-base-pin="true"]');
+  if (basePinEl) {
+    swapDialPosClass(basePinEl, dial.masterRiskBps);
+    basePinEl.textContent = `BASE ${chosenProfile.riskPctLabel}`;
+  }
+
+  const liveMarkerEl = masterEl.querySelector?.('[data-dial-live-marker="true"]');
+  if (liveMarkerEl) {
+    swapDialPosClass(liveMarkerEl, targets.riskBps);
+    swapDialLevelClass(liveMarkerEl, targets.cssClass);
+    liveMarkerEl.classList?.toggle('is-shifted', isShifted);
+    liveMarkerEl.classList?.toggle('is-locked', !isShifted);
+    liveMarkerEl.setAttribute?.('data-dial-live-bps', String(targets.riskBps));
+    const pillTxtEl = liveMarkerEl.querySelector?.('[data-dial-live-pill-text="true"]');
+    if (pillTxtEl) {
+      pillTxtEl.textContent = isShifted ? `AI LIVE ${targets.riskPctLabel}` : `LOCKED ${targets.riskPctLabel}`;
+    }
+  }
+
+  const legendEl = masterEl.querySelector?.('[data-dial-live-legend="true"]');
+  if (legendEl) {
+    swapDialLevelClass(legendEl, targets.cssClass);
+    legendEl.textContent = buildLiveRailLegendText(dial, chosenProfile, targets);
+  }
+
   const presetBtns = masterEl.querySelectorAll?.('[data-dial-master-preset]') ?? [];
   for (const btn of presetBtns) {
     const presetBps = Number(btn.getAttribute?.('data-dial-master-preset'));
     const active = presetBps === dial.masterRiskBps;
+    const aiLive = isShifted && presetBps === targets.riskBps;
     btn.classList?.toggle('is-active', active);
+    btn.classList?.toggle('is-ai-live', aiLive);
     btn.setAttribute?.('aria-pressed', active ? 'true' : 'false');
     btn.disabled = readOnly;
+    const tagEl = btn.querySelector?.('[data-dial-preset-ai-tag]');
+    if (tagEl) {
+      tagEl.hidden = !aiLive;
+    }
   }
 
   const metricMap = {
