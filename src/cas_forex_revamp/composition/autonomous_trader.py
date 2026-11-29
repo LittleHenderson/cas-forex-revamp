@@ -4919,36 +4919,84 @@ class AutonomousAiTrader:
                 "sl": decimal_text(sl_price),
                 "tp": decimal_text(tp_price),
             }
-            macro_radar_prompt = getattr(self, "_macro_radar", None)
-            if macro_radar_prompt is not None and "qwen3" not in active_id.lower():
-                m_prompt = macro_radar_prompt.compact_summary(now=ts)
-                if m_prompt.get("enabled") and m_prompt.get("fresh"):
-                    fact_obj["macro_weather"] = {
-                        "weather_level": m_prompt["weather_level"],
-                        "advisory_action": m_prompt["advisory_action"],
-                        "usd_bias": m_prompt["usd_bias"],
-                        "risk_sentiment": m_prompt["risk_sentiment"],
-                        "uncertainty_level": m_prompt["uncertainty_level"],
-                        "max_odds_jump_pct": m_prompt["max_odds_jump_pct"],
-                    }
-                    macro_radar_prompt.record_ai_usage(
-                        usage_kind="AI_MODEL_ANALYSIS",
-                        symbol=sym,
-                        detail=f"Injected Kalshi & Polymarket {m_prompt['weather_level']} / {m_prompt['usd_bias']} into {active_id}",
-                        now=ts,
-                    )
             if self._adaptive_lab is not None and "qwen3" not in active_id.lower():
                 sess_reg_prompt = (
                     lab_dec.snapshot.session_region
                     if (lab_dec is not None and lab_dec.snapshot is not None)
                     else "NEW_YORK"
                 )
+                base_fact_len = len(canonical_bytes(fact_obj))
+                nb_budget = max(120, min(680, 990 - base_fact_len))
                 fact_obj["field_notebook"] = self._adaptive_lab.build_prompt_memory_block(
                     symbol=sym,
                     session_region=sess_reg_prompt,
                     entry_regime=regime_name,
                     strategy_id=chosen_strategy_id,
-                    max_bytes=950,
+                    max_bytes=nb_budget,
+                )
+            req_facts: list[DecisionFact] = [
+                DecisionFact(
+                    f"observed-{cycle_id}",
+                    "Observed market and barbell equity",
+                    canonical_bytes(fact_obj).decode("utf-8"),
+                    (ev_id,),
+                )
+            ]
+            if "qwen3" not in active_id.lower():
+                dir_fit_val = (
+                    str(macro_guard.get("directional_fit") or "NEUTRAL")
+                    if macro_guard is not None
+                    else "NEUTRAL"
+                )
+                dir_usd_val = (
+                    str(macro_guard.get("usd_bias") or "NEUTRAL")
+                    if macro_guard is not None
+                    else "NEUTRAL"
+                )
+                macro_two_way_obj: dict[str, Any] = {
+                    "side": side.value,
+                    "profit_mechanism": (
+                        "BUY_PROFITS_WHEN_PRICE_RISES"
+                        if side.value == "BUY"
+                        else "SELL_PROFITS_WHEN_PRICE_FALLS"
+                    ),
+                    "principle": (
+                        "Two-way profit rule: BUY earns on rising prices; SELL earns on falling prices. "
+                        "Mastering both rising (BUY) and falling (SELL) moves maximizes balance growth."
+                    ),
+                    "macro_directional_fit": dir_fit_val,
+                    "macro_usd_bias": dir_usd_val,
+                }
+                if self._adaptive_lab is not None:
+                    dm_lab = self._adaptive_lab.directional_mastery_summary()
+                    macro_two_way_obj["buy_record"] = f"{dm_lab['buy_wins']}/{dm_lab['buy_trades']} ({dm_lab['buy_win_rate_pct']}%)"
+                    macro_two_way_obj["sell_record"] = f"{dm_lab['sell_wins']}/{dm_lab['sell_trades']} ({dm_lab['sell_win_rate_pct']}%)"
+                macro_radar_prompt = getattr(self, "_macro_radar", None)
+                if macro_radar_prompt is not None:
+                    m_prompt = macro_radar_prompt.compact_summary(now=ts)
+                    if m_prompt.get("enabled") and m_prompt.get("fresh"):
+                        macro_two_way_obj["macro_weather"] = {
+                            "weather_level": m_prompt["weather_level"],
+                            "advisory_action": m_prompt["advisory_action"],
+                            "usd_bias": m_prompt["usd_bias"],
+                            "risk_sentiment": m_prompt["risk_sentiment"],
+                            "uncertainty_level": m_prompt["uncertainty_level"],
+                            "max_odds_jump_pct": m_prompt["max_odds_jump_pct"],
+                            "proposed_trade_fit": dir_fit_val,
+                        }
+                        macro_radar_prompt.record_ai_usage(
+                            usage_kind="AI_MODEL_ANALYSIS",
+                            symbol=sym,
+                            detail=f"Injected Kalshi & Polymarket {m_prompt['weather_level']} / {m_prompt['usd_bias']} into {active_id}",
+                            now=ts,
+                        )
+                req_facts.append(
+                    DecisionFact(
+                        f"two-way-macro-{cycle_id}",
+                        "Two-way BUY/SELL profit mastery and Kalshi/Polymarket weather",
+                        canonical_bytes(macro_two_way_obj).decode("utf-8"),
+                        (ev_id,),
+                    )
                 )
             req = DecisionRequest(
                 request_id=f"req-{cycle_id}",
@@ -4963,7 +5011,7 @@ class AutonomousAiTrader:
                         intent,
                     ),
                 ),
-                facts=(DecisionFact(f"observed-{cycle_id}", "Observed market and barbell equity", canonical_bytes(fact_obj).decode("utf-8"), (ev_id,)),),
+                facts=tuple(req_facts),
                 evidence=(EvidenceReference(ev_id, EvidenceKind.OBSERVATION, "autonomous-ai-trader", content_digest(fact_obj), ts),),
             )
             max_gen = 12288 if eff_depth == "high" else (6144 if eff_depth == "medium" else 2048)

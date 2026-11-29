@@ -796,6 +796,26 @@ class MacroWeatherRadar:
             elif against:
                 self._shadow_against_usd_bias += 1
 
+        profit_mech = (
+            "BUY_PROFITS_WHEN_PRICE_RISES"
+            if side_up == "BUY"
+            else ("SELL_PROFITS_WHEN_PRICE_FALLS" if side_up == "SELL" else "NEUTRAL")
+        )
+        dir_fit = "ALIGNED_TAILWIND" if aligned else ("AGAINST_HEADWIND" if against else "NEUTRAL")
+        if dir_fit == "ALIGNED_TAILWIND":
+            dir_guidance = (
+                f"TAILWIND: {usd_bias} supports {side_up} {sym_up} "
+                f"({'profits on price rise' if side_up == 'BUY' else 'profits on price fall'})."
+            )
+        elif dir_fit == "AGAINST_HEADWIND":
+            dir_guidance = (
+                f"HEADWIND: {usd_bias} opposes {side_up} {sym_up}; require extra confirmation."
+            )
+        else:
+            dir_guidance = (
+                f"NEUTRAL macro wind for {side_up} {sym_up} "
+                f"({'BUY earns on rise' if side_up == 'BUY' else 'SELL earns on fall'})."
+            )
         return {
             "enforced": active_enforced,
             "pause_new_entries": active_enforced and adv == ADVISORY_PAUSE_NEW_ENTRIES,
@@ -805,6 +825,9 @@ class MacroWeatherRadar:
             "usd_bias": usd_bias,
             "aligned_with_usd_bias": aligned,
             "against_usd_bias": against,
+            "directional_fit": dir_fit,
+            "profit_mechanism": profit_mech,
+            "directional_guidance": dir_guidance,
             "reason": (
                 f"MACRO_RADAR_{snap['weather_level']} ({snap['weather_summary']})"
                 if active_enforced and adv != ADVISORY_NORMAL
