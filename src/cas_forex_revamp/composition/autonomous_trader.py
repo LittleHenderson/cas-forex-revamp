@@ -134,6 +134,7 @@ from cas_forex_revamp.composition.trend_regime import (
 from cas_forex_revamp.venue.dual_shield_router import BROKER_HUGOSWAY_MT5, DualShieldBrokerRouter
 from cas_forex_revamp.venue.live_auth_ticket import LiveAuthorizationError
 from cas_forex_revamp.venue.live_market_stream import EXPANDED_MARKETS, INDEX_INSTRUMENTS
+from cas_forex_revamp.venue.macro_weather_radar import MacroWeatherRadar
 from cas_forex_revamp.venue.mt5_broker_bridge import (
     MT5_CONTRACT_SIZE,
     MT5_GOLD_CONTRACT_SIZE,
@@ -786,6 +787,7 @@ class AutonomousAiTrader:
         state_dir: str | Path | None = None,
         telegram_notifier: Any | None = None,
         adaptive_lab: AdaptiveStrategyLab | None = None,
+        macro_radar: MacroWeatherRadar | None = None,
     ) -> None:
         if not isinstance(router, DualShieldBrokerRouter):
             raise ContractError("AutonomousAiTrader requires a DualShieldBrokerRouter")
@@ -803,6 +805,8 @@ class AutonomousAiTrader:
             raise ContractError("compounding_controller must be a CompoundingAndMilestoneController or None")
         if phase8_bridge is not None and not isinstance(phase8_bridge, Phase8LiveTradingBridge):
             raise ContractError("phase8_bridge must be a Phase8LiveTradingBridge or None")
+        if macro_radar is not None and not isinstance(macro_radar, MacroWeatherRadar):
+            raise ContractError("macro_radar must be a MacroWeatherRadar or None")
         if (
             isinstance(ai_inference_cooldown_seconds, bool)
             or not isinstance(ai_inference_cooldown_seconds, (int, float))
@@ -866,6 +870,7 @@ class AutonomousAiTrader:
         self._demo_high_growth: DemoHighGrowthProfile = init_dhg
         self._option_b_demo: Any | None = option_b_demo
         self._adaptive_lab: AdaptiveStrategyLab | None = adaptive_lab
+        self._macro_radar: MacroWeatherRadar | None = macro_radar
         self._pending_lab_decision: StrategyCandidateDecision | None = None
         self._symbol_loss_cooldown_until: dict[str, datetime] = {}
         self._fast_tick_ms = fast_tick_ms
@@ -1318,6 +1323,16 @@ class AutonomousAiTrader:
     @property
     def adaptive_strategy_lab(self) -> AdaptiveStrategyLab | None:
         return self._adaptive_lab
+
+    def bind_macro_radar(self, radar: MacroWeatherRadar | None) -> None:
+        if radar is not None and not isinstance(radar, MacroWeatherRadar):
+            raise ContractError("macro_radar must be a MacroWeatherRadar or None")
+        with self._lock:
+            self._macro_radar = radar
+
+    @property
+    def macro_radar(self) -> MacroWeatherRadar | None:
+        return getattr(self, "_macro_radar", None)
 
     def bind_option_b_demo(self, option_b_demo: Any | None) -> None:
         with self._lock:
@@ -1936,6 +1951,44 @@ class AutonomousAiTrader:
             drawdown_pct=dd_q,
             valve_score=v_score_dec,
         )
+        macro_radar_obj = getattr(self, "_macro_radar", None)
+        if macro_radar_obj is not None:
+            msnap = macro_radar_obj.snapshot()
+            m_cap = msnap.get("recommended_risk_cap_bps")
+            if (
+                msnap.get("enabled")
+                and msnap.get("enforcement_mode") == "ACTIVE_GUARD"
+                and msnap.get("fresh")
+                and isinstance(m_cap, int)
+                and 20 <= m_cap < int(eff["effective_risk_bps"])
+            ):
+                capped = resolve_dial_effective_params(
+                    m_cap,
+                    cap_base,
+                    ai_discretion_enabled=False,
+                    ai_discretion_ceiling_bps=m_cap,
+                    regime=clean_reg,
+                    consecutive_losses=consec,
+                    drawdown_pct=dd_q,
+                    valve_score=v_score_dec,
+                )
+                eff = dict(eff)
+                for k_cap in (
+                    "effective_risk_bps",
+                    "effective_risk_pct",
+                    "effective_label",
+                    "css_class",
+                    "risk_per_trade_usd",
+                    "max_open_trades",
+                    "min_signal_prob",
+                ):
+                    eff[k_cap] = capped[k_cap]
+                eff["ai_discretion_shifted"] = True
+                eff["ai_discretion_direction"] = "DOWN"
+                eff["ai_discretion_reason"] = (
+                    f"Macro Weather Radar {msnap['weather_level']}: "
+                    f"capped to {capped['effective_risk_pct']}% {capped['effective_label']}"
+                )
         out = {
             "schema": "cas-forex.aggression-dial-summary/1",
             "scope_id": str(raw_dial["scope_id"]),
@@ -4305,6 +4358,38 @@ class AutonomousAiTrader:
                 return report
 
             sym, side, bid, ask, setup_note, regime_name, is_pyramid_add, parent_ticket, leg_index = setup
+            macro_guard: dict[str, Any] | None = None
+            macro_radar_cyc = getattr(self, "_macro_radar", None)
+            if macro_radar_cyc is not None:
+                macro_guard = macro_radar_cyc.observe_trade_proposal(
+                    symbol=sym,
+                    side=side.value,
+                    now=ts,
+                )
+                if macro_guard.get("pause_new_entries"):
+                    self._veto_count += 1
+                    self._last_action = "WAIT"
+                    self._last_symbol = sym
+                    self._last_reason = (
+                        f"MACRO_RADAR_PAUSED_NEW_ENTRIES:{macro_guard.get('reason') or 'SEVERE_STORM'}"
+                    )
+                    self._last_cycle_ms = max(1, (time.monotonic_ns() - t0_ns) // 1_000_000)
+                    if self._parallel_tiers is not None and quotes_map:
+                        self._parallel_tiers.process_tick(quotes=quotes_map, signal=None, now=ts)
+                    report = {
+                        "schema": "cas-forex.ai-cycle/1",
+                        "cycle_id": cycle_id,
+                        "observed_at": _iso(ts),
+                        "model_id": self._registry.active_model_id,
+                        "cadence": self._last_cadence,
+                        "action": "WAIT",
+                        "symbol": sym,
+                        "reason": self._last_reason,
+                        "valve_score": self._last_valve_score,
+                        "protection_updates": prot_updates,
+                    }
+                    self._append_journal_cycle(report)
+                    return report
             quota_full = self._quota.snapshot(
                 now=ts,
                 starting_equity=total_eq if total_eq > 0 else None,
@@ -4467,6 +4552,20 @@ class AutonomousAiTrader:
                 )
             else:
                 lab_dec = None
+            if (
+                macro_guard is not None
+                and macro_guard.get("enforced")
+                and isinstance(macro_guard.get("risk_cap_bps"), int)
+                and macro_guard["risk_cap_bps"] > 0
+            ):
+                macro_cap_pct = Decimal(macro_guard["risk_cap_bps"]) / Decimal("100")
+                max_barbell_pct = max(Decimal("0.01"), self._router.barbell.max_stop_loss_equity_risk_pct)
+                with localcontext() as ctx:
+                    ctx.prec = 40
+                    macro_scale_cap = (macro_cap_pct / max_barbell_pct).quantize(
+                        Decimal("0.0001"), rounding=ROUND_FLOOR
+                    )
+                eff_mult = max(Decimal("0.05"), min(eff_mult, macro_scale_cap))
             params = self._protection_cfg(sym, eff_mult)
             t_sz = _tick_size(sym)
             spread = max(t_sz, ask - bid)
@@ -4809,6 +4908,18 @@ class AutonomousAiTrader:
                 "sl": decimal_text(sl_price),
                 "tp": decimal_text(tp_price),
             }
+            macro_radar_prompt = getattr(self, "_macro_radar", None)
+            if macro_radar_prompt is not None and "qwen3" not in active_id.lower():
+                m_prompt = macro_radar_prompt.compact_summary(now=ts)
+                if m_prompt.get("enabled") and m_prompt.get("fresh"):
+                    fact_obj["macro_weather"] = {
+                        "weather_level": m_prompt["weather_level"],
+                        "advisory_action": m_prompt["advisory_action"],
+                        "usd_bias": m_prompt["usd_bias"],
+                        "risk_sentiment": m_prompt["risk_sentiment"],
+                        "uncertainty_level": m_prompt["uncertainty_level"],
+                        "max_odds_jump_pct": m_prompt["max_odds_jump_pct"],
+                    }
             if self._adaptive_lab is not None and "qwen3" not in active_id.lower():
                 sess_reg_prompt = (
                     lab_dec.snapshot.session_region
@@ -6347,6 +6458,9 @@ class AutonomousAiTrader:
                 focus_sym = str(self._top_watch_symbol or EXPANDED_MARKETS[0])
                 focus_status = f"SCANNING {len(EXPANDED_MARKETS)} MARKETS · Top Watch: {focus_sym}"
             self._current_focus_status = focus_status
+            macro_radar_snap = getattr(self, "_macro_radar", None)
+            if macro_radar_snap is not None:
+                payload["macro_radar"] = macro_radar_snap.compact_summary(now=ts)
             payload["telegram_alerts"] = (
                 self._telegram_notifier.snapshot()
                 if self._telegram_notifier is not None
