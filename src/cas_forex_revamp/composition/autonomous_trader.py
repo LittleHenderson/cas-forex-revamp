@@ -93,8 +93,10 @@ from cas_forex_revamp.venue.execution_event_bus import (
 from cas_forex_revamp.valve.aggression_dial import (
     AggressionDialStore,
     MIN_CONSTITUTIONAL_VALVE_PROB,
+    HIGH_RISK_MIN_BPS,
     REFERENCE_CAPITAL_USD,
     resolve_effective_params as resolve_dial_effective_params,
+    resolve_live_effective_caps,
 )
 from cas_forex_revamp.valve.daily_quota import (
     DailyQuotaGovernanceStore,
@@ -1908,11 +1910,27 @@ class AutonomousAiTrader:
             except (InvalidOperation, ValueError, TypeError):
                 v_score_dec = Decimal("0.60")
         clean_reg = str(regime or self._last_regime or REGIME_TREND_IGNITION).strip().upper() or REGIME_TREND_IGNITION
-        eff = resolve_dial_effective_params(
+        exec_mode_up = str(getattr(self._router, "execution_mode", "DEMO") or "DEMO").strip().upper()
+        is_live_exec = exec_mode_up == "LIVE" or bool(getattr(self._router, "live_trading_armed", False))
+        raw_scope = str(raw_dial.get("scope_id") or "")
+        raw_conf_ceil = int(raw_dial.get("live_high_risk_confirmed_ceiling_bps", 0) or 0)
+        raw_conf_scope = str(raw_dial.get("live_high_risk_confirmed_scope") or "")
+        raw_conf_at = str(raw_dial.get("live_high_risk_confirmed_at") or "")
+        eff_base_bps, eff_ai_en, eff_ceil_bps, live_prov_ok = resolve_live_effective_caps(
             int(raw_dial["master_risk_bps"]),
+            bool(raw_dial["ai_discretion_enabled"]),
+            int(raw_dial["ai_discretion_ceiling_bps"]),
+            live_mode=is_live_exec,
+            confirmed_ceiling_bps=raw_conf_ceil,
+            confirmed_scope=raw_conf_scope,
+            scope_id=raw_scope,
+            confirmed_at=raw_conf_at,
+        )
+        eff = resolve_dial_effective_params(
+            eff_base_bps,
             cap_base,
-            ai_discretion_enabled=bool(raw_dial["ai_discretion_enabled"]),
-            ai_discretion_ceiling_bps=int(raw_dial["ai_discretion_ceiling_bps"]),
+            ai_discretion_enabled=eff_ai_en,
+            ai_discretion_ceiling_bps=eff_ceil_bps,
             regime=clean_reg,
             consecutive_losses=consec,
             drawdown_pct=dd_q,
@@ -1942,6 +1960,8 @@ class AutonomousAiTrader:
             "max_drawdown_pct": str(eff["max_drawdown_pct"]),
             "regime": str(eff["regime"]),
             "consecutive_losses": int(eff["consecutive_losses"]),
+            "live_high_risk_confirmed": bool(live_prov_ok) if is_live_exec else bool(raw_dial.get("live_high_risk_confirmed", False)),
+            "live_high_risk_confirmed_ceiling_bps": int(raw_conf_ceil) if live_prov_ok else 0,
             "drawdown_pct": str(eff["drawdown_pct"]),
             "valve_score": str(eff["valve_score"]),
             "audit_count": int(raw_dial["audit_count"]),
@@ -4376,8 +4396,22 @@ class AutonomousAiTrader:
                     if (strong_runner_eligible or realized_today >= dial_soft_q)
                     else Decimal("1.00")
                 )
+                sink_live_exec = (
+                    str(getattr(self._router, "execution_mode", "DEMO") or "DEMO").strip().upper() == "LIVE"
+                    or bool(getattr(self._router, "live_trading_armed", False))
+                )
+                sink_dial_pct = Decimal(str(dial_eff["effective_risk_pct"]))
+                if sink_live_exec:
+                    sink_conf_ok = bool(dial_eff.get("live_high_risk_confirmed", False))
+                    sink_conf_ceil = int(dial_eff.get("live_high_risk_confirmed_ceiling_bps", 0) or 0)
+                    sink_live_max_bps = (
+                        min(100, sink_conf_ceil)
+                        if (sink_conf_ok and sink_conf_ceil >= HIGH_RISK_MIN_BPS)
+                        else (HIGH_RISK_MIN_BPS - 1)
+                    )
+                    sink_dial_pct = min(sink_dial_pct, Decimal(sink_live_max_bps) / Decimal("100"))
                 dial_risk_pct = min(
-                    Decimal(str(dial_eff["effective_risk_pct"])),
+                    sink_dial_pct,
                     self._router.barbell.max_stop_loss_equity_risk_pct,
                     self._effective_stop_risk_ceiling_pct(),
                 )

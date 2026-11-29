@@ -818,6 +818,7 @@ class Audit0b16e88CockpitAndOperatorFindingsTests(unittest.TestCase):
                         "SET_TIER_RISK_BPS",
                         tier_id="TIER_5_300",
                         target_bps=95,
+                        ai_ceiling_bps=100,
                     )
                     st_ok_doc, ok_doc = _http_json(
                         srv.bound_port,
@@ -840,6 +841,7 @@ class Audit0b16e88CockpitAndOperatorFindingsTests(unittest.TestCase):
                         dial.scope_id,
                         "SET_MASTER_RISK_BPS",
                         target_bps=55,
+                        ai_ceiling_bps=100,
                     )
                     st_ok_ph, ok_ph = _http_json(
                         srv.bound_port,

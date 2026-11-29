@@ -461,6 +461,34 @@ class DurableModelExecutionGate:
     def max_daily_spend_usd(self) -> Decimal:
         return self._max_daily_spend_usd
 
+    @property
+    def scope_id(self) -> str:
+        return self._scope_id
+
+    @property
+    def db_path(self) -> Path:
+        return self._path
+
+    def create_partitioned_gate(
+        self,
+        *,
+        scope_id: str,
+        max_calls_per_day: int,
+        max_daily_spend_usd: Decimal | str | int,
+    ) -> "DurableModelExecutionGate":
+        """Create an isolated durable budget partition sharing the SQLite store under a distinct scope_id (Finding 5)."""
+        return DurableModelExecutionGate(
+            db_path=self._path,
+            max_calls_per_day=max_calls_per_day,
+            max_daily_spend_usd=max_daily_spend_usd,
+            default_call_cost_usd=self._default_call_cost_usd,
+            allowed_models=self._allowed_models,
+            expires_at=self._expires_at,
+            scope_id=scope_id,
+            clock=self._clock,
+            pricing_micro_usd_per_1m=self._pricing,
+        )
+
     def estimate_worst_case_cost_usd(
         self,
         model_id: str,

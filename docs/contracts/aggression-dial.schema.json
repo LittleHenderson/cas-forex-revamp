@@ -162,6 +162,22 @@
     },
     "audit_head_sha256": {
       "$ref": "#/$defs/sha256Hex"
+    },
+    "live_high_risk_confirmed": {
+      "type": "boolean"
+    },
+    "live_high_risk_confirmed_ceiling_bps": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "live_high_risk_confirmed_scope": {
+      "type": "string",
+      "maxLength": 160
+    },
+    "live_high_risk_confirmed_at": {
+      "type": "string",
+      "maxLength": 64
     }
   },
   "$defs": {
@@ -579,7 +595,11 @@
         },
         "ai_discretion_direction": {
           "type": "string",
-          "enum": ["UP", "DOWN", "HOLD"]
+          "enum": [
+            "UP",
+            "DOWN",
+            "HOLD"
+          ]
         },
         "effective_risk_bps": {
           "$ref": "#/$defs/riskBps"

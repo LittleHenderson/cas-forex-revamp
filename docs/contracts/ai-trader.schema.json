@@ -1784,6 +1784,14 @@
         },
         "audit_head_sha256": {
           "$ref": "#/$defs/sha256Hex"
+        },
+        "live_high_risk_confirmed": {
+          "type": "boolean"
+        },
+        "live_high_risk_confirmed_ceiling_bps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
         }
       }
     },
