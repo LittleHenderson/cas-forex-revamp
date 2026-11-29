@@ -1559,6 +1559,10 @@ class AdaptiveStrategyLab:
         self._shadow_trades_total: int = 0
         self._last_shadow_eval_mono_s: int = 0
         self._evolved_seq: int = 1
+        self._dir_stats: dict[str, dict[str, Any]] = {
+            "BUY": {"trades": 0, "wins": 0, "net_pnl_usd": _ZERO, "sum_r": _ZERO},
+            "SELL": {"trades": 0, "wins": 0, "net_pnl_usd": _ZERO, "sum_r": _ZERO},
+        }
 
         self._bootstrap_db()
 
@@ -1699,6 +1703,23 @@ class AdaptiveStrategyLab:
             self._attr_head_sha256 = (
                 str(attr_row["entry_sha256"]) if attr_row is not None else GENESIS_SHA256
             )
+            self._dir_stats = {
+                "BUY": {"trades": 0, "wins": 0, "net_pnl_usd": _ZERO, "sum_r": _ZERO},
+                "SELL": {"trades": 0, "wins": 0, "net_pnl_usd": _ZERO, "sum_r": _ZERO},
+            }
+            for drow in conn.execute(
+                "SELECT side, net_pnl_usd, realized_r FROM strategy_trade_attribution"
+            ).fetchall():
+                d_side = str(drow["side"] or "").strip().upper()
+                if d_side in self._dir_stats:
+                    d_pnl = _d(drow["net_pnl_usd"])
+                    d_r = _d(drow["realized_r"])
+                    st_d = self._dir_stats[d_side]
+                    st_d["trades"] = int(st_d["trades"]) + 1
+                    if d_pnl > _ZERO:
+                        st_d["wins"] = int(st_d["wins"]) + 1
+                    st_d["net_pnl_usd"] = st_d["net_pnl_usd"] + d_pnl
+                    st_d["sum_r"] = st_d["sum_r"] + d_r
         finally:
             conn.close()
 
@@ -1984,6 +2005,47 @@ class AdaptiveStrategyLab:
             decisions.sort(key=lambda d: (d.utility_score, d.risk_weight_multiplier), reverse=True)
             return decisions
 
+    def directional_mastery_summary(self) -> dict[str, Any]:
+        """O(1) float-free BUY (rising) vs SELL (falling) accuracy & PnL summary (0 SQLite queries)."""
+        with self._lock:
+            b = self._dir_stats["BUY"]
+            s = self._dir_stats["SELL"]
+            bt = int(b["trades"])
+            bw = int(b["wins"])
+            bp = b["net_pnl_usd"]
+            st = int(s["trades"])
+            sw = int(s["wins"])
+            sp = s["net_pnl_usd"]
+            b_wr = ((Decimal(bw) * Decimal("100")) / Decimal(bt)).quantize(_Q2, rounding=ROUND_HALF_UP) if bt > 0 else _ZERO
+            s_wr = ((Decimal(sw) * Decimal("100")) / Decimal(st)).quantize(_Q2, rounding=ROUND_HALF_UP) if st > 0 else _ZERO
+            if bt == 0 and st == 0:
+                coaching = "No closed directional trades yet; seek clean high-probability BUY (rising) and SELL (falling) setups equally."
+            elif st == 0 and bt > 0:
+                coaching = "Only BUY trades recorded so far; actively capture clean falling downtrend SELL opportunities too."
+            elif bt == 0 and st > 0:
+                coaching = "Only SELL trades recorded so far; actively capture clean rising uptrend BUY opportunities too."
+            else:
+                coaching = (
+                    f"Two-way scorecard: BUY(rising) {bw}/{bt} ({_q2_str(b_wr)}%, ${_q2_str(bp)}) vs "
+                    f"SELL(falling) {sw}/{st} ({_q2_str(s_wr)}%, ${_q2_str(sp)}). Master both directions."
+                )
+            return {
+                "buy_trades": bt,
+                "buy_wins": bw,
+                "buy_win_rate_pct": _q2_str(b_wr),
+                "buy_net_pnl_usd": _q2_str(bp),
+                "sell_trades": st,
+                "sell_wins": sw,
+                "sell_win_rate_pct": _q2_str(s_wr),
+                "sell_net_pnl_usd": _q2_str(sp),
+                "total_trades": bt + st,
+                "two_way_rule": (
+                    "BUY profits when price RISES; SELL profits when price FALLS. "
+                    "Predicting both rising and falling moves accurately maximizes balance growth."
+                ),
+                "coaching_note": coaching,
+            }
+
     def build_prompt_memory_block(
         self,
         *,
@@ -2026,7 +2088,19 @@ class AdaptiveStrategyLab:
                     picked.append(n)
                     picked_ids.add(nid)
 
-            lines = ["FIELD_NOTES:"]
+            dir_m = self.directional_mastery_summary()
+            lines = [
+                "TWO_WAY_RULE: BUY profits on rising prices; SELL profits on falling prices. "
+                "Master BOTH BUY and SELL to maximize balance growth.",
+                _ascii_clean(
+                    f"TWO_WAY_STATS: BUY={dir_m['buy_wins']}/{dir_m['buy_trades']} "
+                    f"({dir_m['buy_win_rate_pct']}%,${dir_m['buy_net_pnl_usd']}) | "
+                    f"SELL={dir_m['sell_wins']}/{dir_m['sell_trades']} "
+                    f"({dir_m['sell_win_rate_pct']}%,${dir_m['sell_net_pnl_usd']})",
+                    max_len=160,
+                ),
+                "FIELD_NOTES:",
+            ]
             for idx, n in enumerate(picked, 1):
                 role = "OWNER" if n.get("author_role") == "OWNER_WAKIL" else "AI"
                 sym_lbl = n.get("related_symbol") or "ALL"

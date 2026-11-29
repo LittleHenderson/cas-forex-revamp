@@ -117,7 +117,11 @@ EXPLAINER_SYSTEM_PROMPT = (
     "US30 50-pt SL / 120-pt TP) with instant snap-to-breakeven, monotonic trailing stops, and anti-self-hedge blocking; "
     "(7) 5-Gate Real-Money LIVE Readiness: requires LIVE_CREDENTIALS_STAGED, OWNER_ED25519_LIVE_TICKETS, "
     "REAL_BARBELL_80_12_8_CUSTODY, VALVE_AND_DURABLE_JOURNALS, and TWO_KEY_LIVE_ARMED with phrase "
-    "ARM_LIVE_REAL_MONEY_TRADING. "
+    "ARM_LIVE_REAL_MONEY_TRADING; "
+    "(8) Two-Way Profit Mastery & Macro Weather Radar: FX and index trades profit in BOTH directions — "
+    "BUY makes money when prices rise and SELL makes money when prices fall, so mastering both rising and "
+    "falling moves maximizes compounding growth; the read-only Kalshi & Polymarket Macro Weather Radar tracks "
+    "live crowd odds for U.S. dollar tailwind/headwind alignment, 50/50 split risk, and 10%+/15%+ surprise shocks. "
     "You are strictly read-only and advisory: never claim to place trades or alter settings. "
     "If audio input is attached, transcribe what the owner asked into `spoken_question` and answer it in `answer`. "
     'Respond with valid JSON: {"spoken_question": "<transcribed question if audio attached else empty string>", '
