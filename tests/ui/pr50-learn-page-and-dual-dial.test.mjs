@@ -5,8 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  LEARN_CHAPTERS,
   LEARN_EPISODES,
   LEARN_GUIDE_SCHEMA,
+  LEARN_PLAYERS,
   createDefaultLearnState,
   renderLearnGuidePage,
 } from '../../ui/src/learn-guide.mjs';
@@ -36,36 +38,30 @@ test('PR50-UI-01: learn-guide.mjs & aggression-dial.mjs obey strict CSP (zero in
   assert.ok(stylesSource.includes('.dial-pos-100 { left: 100.0000%; }'));
 });
 
-test('PR50-UI-02: 04 Learn page renders all 10 episodes, Cruise-Control demo, checklists, emergency table, and glossary even when locked', () => {
-  assert.equal(LEARN_EPISODES.length, 10);
+test('PR50-UI-02: 04 Learn page renders cleanly when locked with animated players, dual-dial guide, and zero inline styles', () => {
+  assert.equal(LEARN_CHAPTERS.length, 13);
+  assert.equal(LEARN_EPISODES.length, 13);
+  assert.equal(LEARN_PLAYERS.length, 14);
   const state = {
     route: 'learn',
     source: 'shared fixture',
     projection: null,
     liveStreamConnected: false,
-    learnGuide: {
-      ...createDefaultLearnState(),
-      activeEpisodeId: 'ep4',
-      demoMarketMode: 'CHOP',
-      demoAiDiscretion: true,
-      glossaryCategory: 'safety',
-      checkedItems: { d1: true },
-    },
+    learnGuide: createDefaultLearnState(),
   };
   const fullHtml = renderApp(state);
   assert.ok(fullHtml.includes('href="#learn"'));
   assert.ok(fullHtml.includes('data-learn-guide="true"'));
   assert.ok(fullHtml.includes(LEARN_GUIDE_SCHEMA));
-  assert.ok(fullHtml.includes('EPISODE 04 OF 10'));
-  assert.ok(fullHtml.includes('AI LIVE 0.35%'));
-  assert.ok(fullHtml.includes('Print / Save Handbook PDF'));
-  assert.ok(fullHtml.includes('161-Parameter Safety Valve'));
+  assert.ok(fullHtml.includes('How to use CAS Forex'));
+  assert.ok(fullHtml.includes('Save as PDF'));
+  assert.ok(fullHtml.includes('AI LIVE 0.95%'));
+  assert.ok(fullHtml.includes('LOCKED 0.60%'));
+  assert.ok(fullHtml.includes('161-PARAM SAFETY VALVE'));
   assert.equal(/\bstyle\s*=/i.test(fullHtml), false);
 
-  const lockedDemoHtml = renderLearnGuidePage({
-    learnGuide: { ...createDefaultLearnState(), demoAiDiscretion: false },
-  });
-  assert.ok(lockedDemoHtml.includes('LOCKED 0.60%'));
+  const pageOnly = renderLearnGuidePage({ learnGuide: createDefaultLearnState() });
+  assert.ok(pageOnly.includes('What on this page is not real'));
 });
 
 test('PR50-UI-03: Master Dial renders Dual-Marker live pointer & AI LIVE preset tag and patches cleanly in-place', () => {
@@ -94,12 +90,11 @@ test('PR50-UI-03: Master Dial renders Dual-Marker live pointer & AI LIVE preset 
   assert.ok(htmlStrong.includes('dial-pos-100'));
   assert.ok(htmlStrong.includes('AI LIVE 1.00%'));
 
-  // Verify zero-innerHTML in-place patching when switching to AI Discretion OFF (locks to 0.60%)
   const classesOf = (init = []) => {
     const s = new Set(init);
     return {
-      add: (c) => s.add(c),
-      remove: (c) => s.delete(c),
+      add: (...cs) => cs.forEach((c) => s.add(c)),
+      remove: (...cs) => cs.forEach((c) => s.delete(c)),
       toggle: (c, force) => (force ? s.add(c) : s.delete(c)),
       contains: (c) => s.has(c),
     };
