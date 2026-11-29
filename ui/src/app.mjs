@@ -89,8 +89,11 @@ import {
   patchAiStrategyLabPanelInPlace,
 } from './ai-strategy-lab-panel.mjs';
 import {
-  LEARN_EPISODES,
+  LEARN_PLAYER_MAP,
   createDefaultLearnState,
+  getLearnStepSpeechText,
+  patchLearnPlayerInPlace,
+  syncAllLearnPlayersInPlace,
 } from './learn-guide.mjs';
 import {
   attachScrollActivityListeners,
@@ -245,6 +248,84 @@ let state = {
   qrPairingTtlSeconds: PAIRING_DEFAULT_TTL_SECONDS,
   qrPairingScope: SESSION_SCOPES.DEVICE_READ_AND_EXPLAINER,
 };
+
+let learnAutoTimer = null;
+
+function stopLearnAutoplay(cancelSpeech = true) {
+  if (learnAutoTimer !== null) {
+    window.clearInterval(learnAutoTimer);
+    learnAutoTimer = null;
+  }
+  const prevId = state.learnGuide?.playingPlayerId ?? null;
+  if (prevId) {
+    state.learnGuide = { ...state.learnGuide, playingPlayerId: null };
+    const stepIdx = Number(state.learnGuide?.playerSteps?.[prevId] ?? 0);
+    patchLearnPlayerInPlace(root, prevId, stepIdx, { playing: false });
+  }
+  if (cancelSpeech) {
+    try { globalThis.speechSynthesis?.cancel?.(); } catch { /* Ignore speech cancel failure. */ }
+  }
+}
+
+function speakLearnStepIfEnabled(playerId, stepIdx) {
+  if (!state.learnGuide?.speakSteps) return;
+  const synth = globalThis.speechSynthesis ?? null;
+  if (!synth || typeof globalThis.SpeechSynthesisUtterance !== 'function') return;
+  const line = getLearnStepSpeechText(playerId, stepIdx);
+  if (!line) return;
+  try {
+    synth.cancel();
+    const utter = new globalThis.SpeechSynthesisUtterance(line);
+    utter.rate = 0.97;
+    synth.speak(utter);
+  } catch { /* Ignore speech failure in headless browsers. */ }
+}
+
+function setLearnPlayerStep(playerId, nextIdx, { speak = true } = {}) {
+  const spec = LEARN_PLAYER_MAP[playerId];
+  if (!spec) return;
+  const clamped = Math.max(0, Math.min(spec.steps.length - 1, Math.trunc(Number(nextIdx) || 0)));
+  const prevSteps = state.learnGuide?.playerSteps ?? {};
+  state.learnGuide = { ...state.learnGuide, playerSteps: { ...prevSteps, [playerId]: clamped } };
+  patchLearnPlayerInPlace(root, playerId, clamped, {
+    playing: state.learnGuide.playingPlayerId === playerId,
+    speaking: Boolean(state.learnGuide.speakSteps),
+  });
+  if (speak) speakLearnStepIfEnabled(playerId, clamped);
+}
+
+function toggleLearnPlayerPlay(playerId) {
+  const spec = LEARN_PLAYER_MAP[playerId];
+  if (!spec) return;
+  if (state.learnGuide?.playingPlayerId === playerId) {
+    stopLearnAutoplay(true);
+    return;
+  }
+  stopLearnAutoplay(true);
+  let cur = Number(state.learnGuide?.playerSteps?.[playerId] ?? 0);
+  if (cur >= spec.steps.length - 1) cur = 0;
+  const prevSteps = state.learnGuide?.playerSteps ?? {};
+  state.learnGuide = {
+    ...state.learnGuide,
+    playingPlayerId: playerId,
+    playerSteps: { ...prevSteps, [playerId]: cur },
+  };
+  patchLearnPlayerInPlace(root, playerId, cur, { playing: true, speaking: Boolean(state.learnGuide.speakSteps) });
+  speakLearnStepIfEnabled(playerId, cur);
+  const stepMs = state.learnGuide?.speakSteps ? 4400 : 2800;
+  learnAutoTimer = window.setInterval(() => {
+    if (state.route !== 'learn' || state.learnGuide?.playingPlayerId !== playerId) {
+      stopLearnAutoplay(false);
+      return;
+    }
+    const nowIdx = Number(state.learnGuide?.playerSteps?.[playerId] ?? 0);
+    if (nowIdx >= spec.steps.length - 1) {
+      stopLearnAutoplay(false);
+      return;
+    }
+    setLearnPlayerStep(playerId, nowIdx + 1, { speak: true });
+  }, stepMs);
+}
 
 function routeFromHash() {
   const route = window.location.hash.slice(1);
@@ -409,6 +490,7 @@ function render(focusMain = false) {
     }
   }
   try { mountMarketCharts(root, state); mountAnalyticsCanvases(root, state); mountMoneyFlowWidget(root, state); } catch { /* Chart/SVG optional in headless environments. */ }
+  if (state.route === 'learn') syncAllLearnPlayersInPlace(root, state.learnGuide);
   if (!focusMain) restoreScrollPosition(scrollSnap);
   try { explainer?.sync(); } catch { disableExplainer(); }
   document.title = `${state.route[0].toUpperCase() + state.route.slice(1)} / CAS Forex`;
@@ -2289,77 +2371,69 @@ root.addEventListener('click', (event) => {
     rerenderAnalyticsInPlace(`[data-inspect-trade="${state.inspectedTradeIdx}"]`);
     return;
   }
-  if (target.dataset.learnEp) {
-    state.learnGuide = { ...state.learnGuide, activeEpisodeId: target.dataset.learnEp };
-    render();
-    root.querySelector(`[data-learn-ep="${target.dataset.learnEp}"]`)?.focus({ preventScroll: true });
+  if (target.dataset.learnJump) {
+    const destId = target.dataset.learnJump;
+    const el = document.getElementById(destId) || root.querySelector(`[id="${destId}"]`);
+    if (el) {
+      const ws = document.getElementById('forex-explainer-workspace');
+      const heading = el.querySelector('h2') || el;
+      if (heading && !heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
+      try { heading?.focus?.({ preventScroll: true }); } catch { /* Optional focus transfer */ }
+      const doScroll = () => {
+        if (ws && ws.scrollHeight > ws.clientHeight + 4) {
+          const wsRect = ws.getBoundingClientRect();
+          const elRect = el.getBoundingClientRect();
+          const nextTop = Math.max(0, Math.round(ws.scrollTop + (elRect.top - wsRect.top) - 24));
+          ws.scrollTop = nextTop;
+        } else if (typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({ behavior: 'auto', block: 'start' });
+        }
+      };
+      doScroll();
+      if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(doScroll);
+    }
     return;
   }
-  if (target.dataset.learnToggleScript) {
-    state.learnGuide = { ...state.learnGuide, showFullScript: !state.learnGuide.showFullScript };
-    render();
-    root.querySelector('[data-learn-toggle-script="true"]')?.focus({ preventScroll: true });
+  if (target.dataset.gplayerBack) {
+    const pid = target.dataset.gplayerBack;
+    stopLearnAutoplay(true);
+    const cur = Number(state.learnGuide?.playerSteps?.[pid] ?? 0);
+    setLearnPlayerStep(pid, cur - 1, { speak: true });
     return;
   }
-  if (target.dataset.learnGlossary) {
-    state.learnGuide = { ...state.learnGuide, glossaryCategory: target.dataset.learnGlossary };
-    render();
-    root.querySelector(`[data-learn-glossary="${target.dataset.learnGlossary}"]`)?.focus({ preventScroll: true });
+  if (target.dataset.gplayerNext) {
+    const pid = target.dataset.gplayerNext;
+    stopLearnAutoplay(true);
+    const cur = Number(state.learnGuide?.playerSteps?.[pid] ?? 0);
+    setLearnPlayerStep(pid, cur + 1, { speak: true });
     return;
   }
-  if (target.dataset.learnCheck) {
-    const cid = target.dataset.learnCheck;
-    const prevMap = state.learnGuide?.checkedItems ?? {};
-    state.learnGuide = { ...state.learnGuide, checkedItems: { ...prevMap, [cid]: !prevMap[cid] } };
-    render();
-    root.querySelector(`[data-learn-check="${cid}"]`)?.focus({ preventScroll: true });
+  if (target.dataset.gplayerDot) {
+    const pid = target.dataset.gplayerDot;
+    stopLearnAutoplay(true);
+    setLearnPlayerStep(pid, Number(target.dataset.gplayerStep ?? 0), { speak: true });
     return;
   }
-  if (target.dataset.learnDemoMode) {
-    state.learnGuide = { ...state.learnGuide, demoMarketMode: target.dataset.learnDemoMode };
-    render();
-    root.querySelector(`[data-learn-demo-mode="${target.dataset.learnDemoMode}"]`)?.focus({ preventScroll: true });
+  if (target.dataset.gplayerPlay) {
+    toggleLearnPlayerPlay(target.dataset.gplayerPlay);
     return;
   }
-  if (target.dataset.learnDemoAi) {
-    state.learnGuide = { ...state.learnGuide, demoAiDiscretion: !state.learnGuide.demoAiDiscretion };
-    render();
-    root.querySelector('[data-learn-demo-ai="true"]')?.focus({ preventScroll: true });
+  if (target.dataset.gplayerSpeak) {
+    const pid = target.dataset.gplayerSpeak;
+    const nextSpeak = !state.learnGuide?.speakSteps;
+    state.learnGuide = { ...state.learnGuide, speakSteps: nextSpeak };
+    if (!nextSpeak) {
+      try { globalThis.speechSynthesis?.cancel?.(); } catch { /* Ignore speech cancel failure. */ }
+    }
+    patchLearnPlayerInPlace(root, pid, Number(state.learnGuide?.playerSteps?.[pid] ?? 0), {
+      playing: state.learnGuide?.playingPlayerId === pid,
+      speaking: nextSpeak,
+    });
+    if (nextSpeak) speakLearnStepIfEnabled(pid, Number(state.learnGuide?.playerSteps?.[pid] ?? 0));
     return;
   }
   if (target.dataset.learnPrint) {
     try { window.print?.(); } catch { /* Print dialog unavailable in headless tests. */ }
-    return;
-  }
-  if (target.dataset.learnSpeak) {
-    const epId = target.dataset.learnSpeak;
-    const synth = globalThis.speechSynthesis ?? null;
-    if (state.learnGuide.speakingEpisodeId === epId) {
-      try { synth?.cancel?.(); } catch { /* Ignore speech cancel failure. */ }
-      state.learnGuide = { ...state.learnGuide, speakingEpisodeId: null };
-      render();
-      return;
-    }
-    const ep = LEARN_EPISODES.find((x) => x.id === epId);
-    if (ep && synth && typeof globalThis.SpeechSynthesisUtterance === 'function') {
-      try {
-        synth.cancel();
-        const utter = new globalThis.SpeechSynthesisUtterance(ep.voiceover);
-        utter.rate = 0.96;
-        utter.onend = () => {
-          state.learnGuide = { ...state.learnGuide, speakingEpisodeId: null };
-          render();
-        };
-        state.learnGuide = { ...state.learnGuide, speakingEpisodeId: epId };
-        render();
-        synth.speak(utter);
-        announce(`Reading Episode ${ep.num} out loud.`);
-      } catch {
-        announce('Voice narration is unavailable in this browser.');
-      }
-    } else {
-      announce('Voice narration is unavailable in this browser.');
-    }
     return;
   }
   if (target.dataset.route) { window.location.hash = target.dataset.route; return; }
@@ -2540,9 +2614,40 @@ dialog.addEventListener('close', () => {
   dialogContext = null;
   dialog.replaceChildren();
 });
+root.addEventListener('keydown', (event) => {
+  if (state.route !== 'learn') return;
+  const playerEl = event.target?.closest?.('[data-gplayer]');
+  if (!playerEl) return;
+  const pid = playerEl.getAttribute('data-gplayer');
+  const spec = LEARN_PLAYER_MAP[pid];
+  if (!spec) return;
+  const cur = Number(state.learnGuide?.playerSteps?.[pid] ?? 0);
+  if (event.key === 'ArrowRight') {
+    event.preventDefault();
+    stopLearnAutoplay(true);
+    setLearnPlayerStep(pid, cur + 1, { speak: true });
+  } else if (event.key === 'ArrowLeft') {
+    event.preventDefault();
+    stopLearnAutoplay(true);
+    setLearnPlayerStep(pid, cur - 1, { speak: true });
+  } else if (event.key === 'Home') {
+    event.preventDefault();
+    stopLearnAutoplay(true);
+    setLearnPlayerStep(pid, 0, { speak: true });
+  } else if (event.key === 'End') {
+    event.preventDefault();
+    stopLearnAutoplay(true);
+    setLearnPlayerStep(pid, spec.steps.length - 1, { speak: true });
+  } else if (event.key === ' ' && event.target === playerEl) {
+    event.preventDefault();
+    toggleLearnPlayerPlay(pid);
+  }
+});
+
 window.addEventListener('hashchange', () => {
   if (dialog.open) dialog.close();
   closeQrPairingDrawer(false);
+  stopLearnAutoplay(true);
   state.route = routeFromHash();
   render(true);
 });
@@ -2653,5 +2758,5 @@ function updateObservationAge() {
 }
 let ageTimer = window.setInterval(updateObservationAge, 1000);
 document.addEventListener('visibilitychange', () => { if (document.hidden) controller?.invalidateReadAge(); updateObservationAge(); });
-window.addEventListener('pagehide', () => { controller?.invalidateReadAge(); stopLiveCockpitPollLoop(); scrollGuard.reset(); window.clearInterval(ageTimer); ageTimer = null; });
+window.addEventListener('pagehide', () => { stopLearnAutoplay(true); controller?.invalidateReadAge(); stopLiveCockpitPollLoop(); scrollGuard.reset(); window.clearInterval(ageTimer); ageTimer = null; });
 window.addEventListener('pageshow', () => { updateObservationAge(); if (ageTimer === null) ageTimer = window.setInterval(updateObservationAge, 1000); if (state.liveStreamConnected) startLiveCockpitPollLoop(); });
