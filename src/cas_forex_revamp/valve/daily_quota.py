@@ -1358,6 +1358,7 @@ class DailyQuotaGovernanceStore:
         starting_equity: Decimal | None = None,
         now: datetime | None = None,
         in_recovery_mode: bool = False,
+        is_breakeven_scratch: bool = False,
     ) -> dict[str, Any]:
         pnl_dec = decimal_value(pnl_usd, "pnl_usd")
         clean_sym = (
@@ -1387,7 +1388,7 @@ class DailyQuotaGovernanceStore:
                 row = self._load_or_init_row(
                     sdate, starting_equity=starting_equity, ts_str=ts_str, max_loss_override=leg_cap
                 )
-                self._apply_trade(row, pnl_dec, ts_str)
+                self._apply_trade(row, pnl_dec, ts_str, is_breakeven_scratch=bool(is_breakeven_scratch))
                 overlaid = self._apply_trading_day_loss_overlay(ts, row, conn=None)
                 if overlaid["status"] == QUOTA_STATUS_LOSS_TRIPPED and row["status"] != QUOTA_STATUS_LOSS_TRIPPED:
                     row["status"] = QUOTA_STATUS_LOSS_TRIPPED
@@ -1412,7 +1413,7 @@ class DailyQuotaGovernanceStore:
                 row = self._load_or_init_row(
                     sdate, starting_equity=starting_equity, ts_str=ts_str, conn=conn, max_loss_override=leg_cap
                 )
-                self._apply_trade(row, pnl_dec, ts_str)
+                self._apply_trade(row, pnl_dec, ts_str, is_breakeven_scratch=bool(is_breakeven_scratch))
                 overlaid = self._apply_trading_day_loss_overlay(ts, row, conn=conn)
                 if overlaid["status"] == QUOTA_STATUS_LOSS_TRIPPED and row["status"] != QUOTA_STATUS_LOSS_TRIPPED:
                     row["status"] = QUOTA_STATUS_LOSS_TRIPPED
@@ -1540,7 +1541,14 @@ class DailyQuotaGovernanceStore:
             finally:
                 conn.close()
 
-    def _apply_trade(self, row: dict[str, Any], pnl_dec: Decimal, ts_str: str) -> None:
+    def _apply_trade(
+        self,
+        row: dict[str, Any],
+        pnl_dec: Decimal,
+        ts_str: str,
+        *,
+        is_breakeven_scratch: bool = False,
+    ) -> None:
         new_pnl = _q2(Decimal(str(row["realized_net_pnl_usd"])) + pnl_dec)
         prev_peak = Decimal(str(row.get("peak_realized_pnl_usd", "0")))
         new_peak = _q2(max(prev_peak, new_pnl, Decimal("0")))
@@ -1550,6 +1558,10 @@ class DailyQuotaGovernanceStore:
         if pnl_dec >= Decimal("0"):
             row["win_count"] = int(row["win_count"]) + 1
             row["consecutive_losses"] = 0
+        elif is_breakeven_scratch:
+            # Break-even fee/slippage scratch: still deducts exact dollars above & enforces dollar loss caps,
+            # but stays streak-neutral so a tiny scratch never falsely trips the consecutive-loss lockout.
+            pass
         else:
             row["loss_count"] = int(row["loss_count"]) + 1
             row["consecutive_losses"] = int(row["consecutive_losses"]) + 1

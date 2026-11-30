@@ -1052,6 +1052,7 @@ class Phase8LiveTradingBridge:
         price: Decimal,
         realized_pnl_usd: Decimal = Decimal("0.00"),
         current_equity_usd: Decimal | None = None,
+        is_breakeven_scratch: bool = False,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Publish an idempotent broker fill/close asynchronously and evaluate House-Money status."""
@@ -1088,6 +1089,7 @@ class Phase8LiveTradingBridge:
             price=price_dec,
             realized_pnl_usd=pnl_dec,
             timestamp_utc=_iso_utc(eval_utc),
+            reason=("BREAKEVEN_SCRATCH" if is_breakeven_scratch else ""),
         )
         pre_publish_equity: Decimal | None = None
         if equity_override is None and self._compounding_controller is not None:

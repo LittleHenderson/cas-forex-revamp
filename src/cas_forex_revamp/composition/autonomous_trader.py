@@ -632,45 +632,190 @@ def _default_protection_params(
     }
 
 
+def _compute_fx_fee_covering_be_cushion(
+    *,
+    symbol: str | None,
+    initial_sl_distance: Decimal | None,
+    tick_size: Decimal,
+    live_spread: Decimal | None,
+) -> Decimal:
+    """Return minimum positive BE offset covering FX broker commission (~0.7p), live spread, and stop slippage."""
+    if symbol is None or symbol in INDEX_INSTRUMENTS:
+        return Decimal("0")
+    pt = _point_unit(symbol)
+    spread_d = (
+        live_spread
+        if (live_spread is not None and live_spread.is_finite() and live_spread > Decimal("0"))
+        else Decimal("0")
+    )
+    raw_pad = max(pt * Decimal("2.5"), spread_d * Decimal("1.5") + pt * Decimal("1.5"))
+    pad_q = max(tick_size, raw_pad.quantize(tick_size, rounding=ROUND_HALF_UP))
+    if initial_sl_distance is not None and initial_sl_distance > Decimal("0"):
+        max_pad = max(tick_size, (initial_sl_distance * Decimal("0.45")).quantize(tick_size, rounding=ROUND_HALF_UP))
+        return min(pad_q, max_pad)
+    return pad_q
+
+
+def _is_breakeven_scratch_close(
+    *,
+    pnl_usd: Decimal,
+    protection_stage: str,
+    starting_equity_usd: Decimal | None,
+    peak_excursion_r: Decimal | None = None,
+) -> bool:
+    """Return True ONLY when a small negative close is a break-even fee/slippage scratch, not a full stop-loss.
+
+    Exact dollar P&L, daily max-loss dollar caps, and profit floors still deduct every penny.
+    """
+    if pnl_usd >= Decimal("0"):
+        return False
+    abs_loss = -pnl_usd
+    eq = (
+        starting_equity_usd
+        if (starting_equity_usd is not None and starting_equity_usd.is_finite() and starting_equity_usd > Decimal("0"))
+        else Decimal("0")
+    )
+    max_eq_scratch = (
+        (eq * Decimal("0.0015")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if eq > Decimal("0")
+        else Decimal("25.00")
+    )
+    stage_norm = str(protection_stage or "").strip().upper()
+    if stage_norm in ("BREAKEVEN_LOCKED", "TRAILING_ACTIVE", "TRAILING_PROFIT"):
+        return abs_loss <= max(Decimal("25.00"), max_eq_scratch)
+    if peak_excursion_r is not None and peak_excursion_r >= Decimal("0.50") and eq > Decimal("0"):
+        dust_cap = (eq * Decimal("0.0003")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if abs_loss <= dust_cap:
+            return True
+    return False
+
+
 def _resolve_position_protection_thresholds(
     cfg: Mapping[str, Decimal],
     *,
     initial_sl_distance: Decimal | None,
     tick_size: Decimal,
     let_winners_run: bool,
+    symbol: str | None = None,
+    live_spread: Decimal | None = None,
+    current_excursion: Decimal | None = None,
 ) -> dict[str, Decimal]:
-    """Scale breakeven and trailing thresholds dynamically off the position's true 1R stop distance."""
+    """Scale breakeven and trailing thresholds dynamically off the position's true 1R stop distance.
+
+    For FX pairs (and ATR-clamped XAUUSD/SPX500), scales directly from true 1R with a real fee+spread
+    cushion so small-ATR stops are never trapped behind static 37.5-pip floors, and progressively
+    tightens trailing stops above +1.80R and +2.20R to protect peak profits.
+    """
     be_trigger = cfg["be_trigger"]
     be_offset = cfg["be_offset"]
     trail_activation = cfg["trail_activation"]
     trail_distance = cfg["trail_distance"]
+    is_fx = symbol is not None and symbol not in INDEX_INSTRUMENTS
+    is_atr_clamped_index = symbol in ("XAUUSD", "SPX500")
     if initial_sl_distance is not None and initial_sl_distance > Decimal("0"):
+        fee_cushion = _compute_fx_fee_covering_be_cushion(
+            symbol=symbol,
+            initial_sl_distance=initial_sl_distance,
+            tick_size=tick_size,
+            live_spread=live_spread,
+        )
         if let_winners_run:
-            be_trigger = max(
-                be_trigger,
-                (initial_sl_distance * Decimal("1.00")).quantize(tick_size, rounding=ROUND_HALF_UP),
-            )
-            be_offset = max(
-                be_offset,
-                (initial_sl_distance * Decimal("0.15")).quantize(tick_size, rounding=ROUND_HALF_UP),
-            )
-            trail_activation = max(
-                trail_activation,
-                (initial_sl_distance * Decimal("1.50")).quantize(tick_size, rounding=ROUND_HALF_UP),
-            )
-            trail_distance = max(
-                trail_distance,
-                (initial_sl_distance * Decimal("0.75")).quantize(tick_size, rounding=ROUND_HALF_UP),
-            )
+            if is_fx or is_atr_clamped_index:
+                be_trigger = max(
+                    tick_size,
+                    (initial_sl_distance * Decimal("1.00")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                be_offset = max(
+                    tick_size,
+                    fee_cushion,
+                    (initial_sl_distance * Decimal("0.18")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                trail_activation = max(
+                    tick_size,
+                    (initial_sl_distance * Decimal("1.50")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                trail_distance = max(
+                    tick_size,
+                    (initial_sl_distance * Decimal("0.75")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+            else:
+                be_trigger = max(
+                    be_trigger,
+                    (initial_sl_distance * Decimal("1.00")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                be_offset = max(
+                    be_offset,
+                    (initial_sl_distance * Decimal("0.15")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                trail_activation = max(
+                    trail_activation,
+                    (initial_sl_distance * Decimal("1.50")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                trail_distance = max(
+                    trail_distance,
+                    (initial_sl_distance * Decimal("0.75")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+            if current_excursion is not None:
+                if current_excursion >= (initial_sl_distance * Decimal("2.20")):
+                    trail_distance = max(
+                        tick_size,
+                        (initial_sl_distance * Decimal("0.35")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                    )
+                elif current_excursion >= (initial_sl_distance * Decimal("1.80")):
+                    trail_distance = max(
+                        tick_size,
+                        (initial_sl_distance * Decimal("0.50")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                    )
         else:
-            be_trigger = max(
-                be_trigger,
-                (initial_sl_distance * Decimal("0.54")).quantize(tick_size, rounding=ROUND_HALF_UP),
-            )
-            trail_activation = max(
-                trail_activation,
-                (initial_sl_distance * Decimal("1.00")).quantize(tick_size, rounding=ROUND_HALF_UP),
-            )
+            if is_fx:
+                be_trigger = max(
+                    tick_size,
+                    (initial_sl_distance * Decimal("0.54")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                be_offset = max(
+                    be_offset,
+                    fee_cushion,
+                    (initial_sl_distance * Decimal("0.18")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                trail_activation = max(
+                    tick_size,
+                    (initial_sl_distance * Decimal("1.00")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                trail_distance = max(
+                    tick_size,
+                    (initial_sl_distance * Decimal("0.50")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                if current_excursion is not None and current_excursion >= (initial_sl_distance * Decimal("1.80")):
+                    trail_distance = max(
+                        tick_size,
+                        (initial_sl_distance * Decimal("0.35")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                    )
+            else:
+                be_trigger = max(
+                    be_trigger,
+                    (initial_sl_distance * Decimal("0.54")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                trail_activation = max(
+                    trail_activation,
+                    (initial_sl_distance * Decimal("1.00")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                )
+                if current_excursion is not None:
+                    if current_excursion >= (initial_sl_distance * Decimal("2.20")):
+                        trail_distance = min(
+                            trail_distance,
+                            max(
+                                tick_size,
+                                (initial_sl_distance * Decimal("0.35")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                            ),
+                        )
+                    elif current_excursion >= (initial_sl_distance * Decimal("1.80")):
+                        trail_distance = min(
+                            trail_distance,
+                            max(
+                                tick_size,
+                                (initial_sl_distance * Decimal("0.50")).quantize(tick_size, rounding=ROUND_HALF_UP),
+                            ),
+                        )
     return {
         "be_trigger": be_trigger,
         "be_offset": be_offset,
@@ -2389,7 +2534,7 @@ class AutonomousAiTrader:
             tuple[str, str, TradeActionType, str, str, Side, Decimal, Decimal, Decimal, Decimal | None, str]
         ] = []
         deferred_p8_closes: list[
-            tuple[str, str, ExecutionEventType, str, Side, Decimal, Decimal, Decimal, Decimal]
+            tuple[str, str, ExecutionEventType, str, Side, Decimal, Decimal, Decimal, Decimal, bool]
         ] = []
         had_stale_close = False
         with self._lock:
@@ -2464,11 +2609,15 @@ class AutonomousAiTrader:
                             init_sl_dist = recon_sl
                     true_1r = init_sl_dist if init_sl_dist is not None else cfg["sl_distance"]
                     lwr_on = bool(self._demo_high_growth.enabled and self._demo_high_growth.let_winners_run)
+                    live_spread_px = max(Decimal("0"), ask - bid)
                     eff_prot = _resolve_position_protection_thresholds(
                         cfg,
                         initial_sl_distance=true_1r,
                         tick_size=t_sz,
                         let_winners_run=lwr_on,
+                        symbol=sym,
+                        live_spread=live_spread_px,
+                        current_excursion=excursion,
                     )
                     if self._adaptive_lab is not None:
                         self._adaptive_lab.on_open_position_tick_fast(
@@ -2485,24 +2634,39 @@ class AutonomousAiTrader:
                     candidate_sl: Decimal | None = None
                     new_stage = stage
 
-                    # Two-Step Profit Ratchet Step 1: at +0.60R MFE, cut downside stop risk by 60% (-0.40R)
-                    if stage == "INITIAL_SL" and true_1r > Decimal("0") and self._adaptive_lab is not None:
-                        dr_trig_r = lab_prof["derisk_trigger_r"] if lab_prof is not None else Decimal("0.60")
-                        dr_rem_r = abs(lab_prof["derisk_stop_r"]) if lab_prof is not None else Decimal("0.40")
-                        dr_trig_pts = (true_1r * dr_trig_r).quantize(t_sz, rounding=ROUND_HALF_UP)
-                        dr_rem_pts = (true_1r * dr_rem_r).quantize(t_sz, rounding=ROUND_HALF_UP)
-                        if dr_trig_pts <= excursion < eff_prot["be_trigger"]:
-                            dr_sl = (
-                                (pos.price_open - dr_rem_pts).quantize(t_sz, rounding=ROUND_HALF_UP)
-                                if pos.side is Side.BUY
-                                else (pos.price_open + dr_rem_pts).quantize(t_sz, rounding=ROUND_HALF_UP)
+                    # Multi-Stage Profit Ratchet (when adaptive_lab is active):
+                    # Step 1 (+0.50R): cut downside risk by 65% (-0.35R) cleanly once
+                    # Step 2 (+0.68R): lock fee-covered positive break-even strictly above spread + commission
+                    # Step 3 (+1.15R): lock >= +0.50R profit floor so +1.2R winners can never slip negative
+                    eff_be_trig = eff_prot["be_trigger"]
+                    if true_1r > Decimal("0") and self._adaptive_lab is not None:
+                        early_be_pts = max(t_sz, (true_1r * Decimal("0.68")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                        eff_be_trig = min(eff_be_trig, early_be_pts)
+                        if stage == "INITIAL_SL":
+                            dr_trig_r = min(
+                                lab_prof["derisk_trigger_r"] if lab_prof is not None else Decimal("0.50"),
+                                Decimal("0.50"),
                             )
-                            if pos.side is Side.BUY and dr_sl < bid - t_sz and (pos.stop_loss is None or dr_sl > pos.stop_loss):
-                                candidate_sl = dr_sl
-                            elif pos.side is Side.SELL and dr_sl > ask + t_sz and (pos.stop_loss is None or dr_sl < pos.stop_loss):
-                                candidate_sl = dr_sl
+                            dr_rem_r = min(
+                                abs(lab_prof["derisk_stop_r"]) if lab_prof is not None else Decimal("0.35"),
+                                Decimal("0.35"),
+                            )
+                            dr_trig_pts = max(t_sz, (true_1r * dr_trig_r).quantize(t_sz, rounding=ROUND_HALF_UP))
+                            dr_rem_pts = max(t_sz, (true_1r * dr_rem_r).quantize(t_sz, rounding=ROUND_HALF_UP))
+                            if dr_trig_pts <= excursion < eff_be_trig:
+                                dr_sl = (
+                                    (pos.price_open - dr_rem_pts).quantize(t_sz, rounding=ROUND_HALF_UP)
+                                    if pos.side is Side.BUY
+                                    else (pos.price_open + dr_rem_pts).quantize(t_sz, rounding=ROUND_HALF_UP)
+                                )
+                                if pos.side is Side.BUY and dr_sl < bid - t_sz and (pos.stop_loss is None or dr_sl > pos.stop_loss):
+                                    candidate_sl = dr_sl
+                                    new_stage = "DERISKED_STEP1"
+                                elif pos.side is Side.SELL and dr_sl > ask + t_sz and (pos.stop_loss is None or dr_sl < pos.stop_loss):
+                                    candidate_sl = dr_sl
+                                    new_stage = "DERISKED_STEP1"
 
-                    if excursion >= eff_prot["be_trigger"]:
+                    if excursion >= eff_be_trig:
                         be_sl = (
                             (pos.price_open + eff_prot["be_offset"]).quantize(t_sz, rounding=ROUND_HALF_UP)
                             if pos.side is Side.BUY
@@ -2514,6 +2678,29 @@ class AutonomousAiTrader:
                         elif pos.side is Side.SELL and be_sl > ask + t_sz and (pos.stop_loss is None or be_sl < pos.stop_loss):
                             candidate_sl = be_sl
                             new_stage = "BREAKEVEN_LOCKED"
+
+                    if true_1r > Decimal("0") and self._adaptive_lab is not None:
+                        mid_lock_trig = max(t_sz, (true_1r * Decimal("1.15")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                        if excursion >= mid_lock_trig:
+                            mid_lock_pts = max(
+                                eff_prot["be_offset"],
+                                (true_1r * Decimal("0.50")).quantize(t_sz, rounding=ROUND_HALF_UP),
+                            )
+                            mid_sl = (
+                                (pos.price_open + mid_lock_pts).quantize(t_sz, rounding=ROUND_HALF_UP)
+                                if pos.side is Side.BUY
+                                else (pos.price_open - mid_lock_pts).quantize(t_sz, rounding=ROUND_HALF_UP)
+                            )
+                            if pos.side is Side.BUY and mid_sl < bid - t_sz:
+                                floor_mid = candidate_sl if candidate_sl is not None else pos.stop_loss
+                                if floor_mid is None or mid_sl > floor_mid:
+                                    candidate_sl = mid_sl
+                                    new_stage = "TRAILING_ACTIVE"
+                            elif pos.side is Side.SELL and mid_sl > ask + t_sz:
+                                ceil_mid = candidate_sl if candidate_sl is not None else pos.stop_loss
+                                if ceil_mid is None or mid_sl < ceil_mid:
+                                    candidate_sl = mid_sl
+                                    new_stage = "TRAILING_ACTIVE"
 
                     if excursion >= eff_prot["trail_activation"]:
                         trail_sl = (
@@ -2657,6 +2844,31 @@ class AutonomousAiTrader:
                                 in_rec_post, cap_post = self._fast_in_recovery_mode_unlocked(
                                     eq_post, equities=eq_map_post
                                 )
+                                closed_stage = self._protection_stage.get(
+                                    stale_tkt, str(meta.get("protection_stage") or "INITIAL_SL")
+                                )
+                                closed_init_sl = _parse_positive_decimal_opt(meta.get("initial_sl_distance"))
+                                closed_peak_r: Decimal | None = None
+                                if closed_init_sl is not None and stale_tkt in self._peak_favorable:
+                                    try:
+                                        ep_closed = Decimal(str(meta.get("entry_price") or "0"))
+                                        pk_closed = self._peak_favorable[stale_tkt]
+                                        side_closed_u = str(meta.get("side") or "BUY").strip().upper()
+                                        exc_closed = (
+                                            (pk_closed - ep_closed)
+                                            if side_closed_u == Side.BUY.value
+                                            else (ep_closed - pk_closed)
+                                        )
+                                        if exc_closed > Decimal("0"):
+                                            closed_peak_r = exc_closed / closed_init_sl
+                                    except (InvalidOperation, ValueError, TypeError, ArithmeticError):
+                                        closed_peak_r = None
+                                is_scratch_close = _is_breakeven_scratch_close(
+                                    pnl_usd=pnl_dec,
+                                    protection_stage=closed_stage,
+                                    starting_equity_usd=eq_post if eq_post > Decimal("0") else None,
+                                    peak_excursion_r=closed_peak_r,
+                                )
                                 q_closed = self._quota.record_realized_trade(
                                     pnl_dec,
                                     symbol=sym_closed,
@@ -2666,10 +2878,12 @@ class AutonomousAiTrader:
                                     starting_equity=eq_post if eq_post > Decimal("0") else None,
                                     now=ts,
                                     in_recovery_mode=in_rec_post,
+                                    is_breakeven_scratch=is_scratch_close,
                                 )
                                 had_stale_close = True
                                 if (
                                     pnl_dec < Decimal("0")
+                                    and not is_scratch_close
                                     and self._demo_high_growth.enabled
                                     and self._demo_high_growth.post_loss_cooldown_seconds > 0
                                 ):
@@ -2698,6 +2912,7 @@ class AutonomousAiTrader:
                                         px_c,
                                         pnl_dec,
                                         eq_post,
+                                        is_scratch_close,
                                     ))
                                 raw_side_lab = str(meta.get("side") or "BUY").strip().upper()
                                 side_lab = Side.SELL if raw_side_lab == Side.SELL.value else Side.BUY
@@ -2786,7 +3001,7 @@ class AutonomousAiTrader:
                     )
                 except Exception as exc_p8p:
                     logger.warning("phase8 protective dispatch skipped for %s: %s", tkt_p, type(exc_p8p).__name__)
-            for brk_c, sym_c, evt_c, tkt_c, side_c, lots_c, px_c, pnl_c, eq_c in deferred_p8_closes:
+            for brk_c, sym_c, evt_c, tkt_c, side_c, lots_c, px_c, pnl_c, eq_c, scratch_c in deferred_p8_closes:
                 try:
                     self._phase8_bridge.record_broker_fill_or_close(
                         broker_id=self._resolve_phase8_broker_id(brk_c),
@@ -2800,6 +3015,7 @@ class AutonomousAiTrader:
                         price=px_c,
                         realized_pnl_usd=pnl_c,
                         current_equity_usd=eq_c if eq_c > Decimal("0") else None,
+                        is_breakeven_scratch=scratch_c,
                         now_utc=ts,
                     )
                 except Exception as exc_p8c:
