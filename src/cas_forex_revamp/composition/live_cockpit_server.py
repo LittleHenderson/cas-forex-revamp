@@ -7363,7 +7363,9 @@ def run_cockpit_cli(
         db_path=runtime_state.state_dir / "adaptive_strategy_lab.sqlite3",
     )
     trader.bind_adaptive_strategy_lab(adaptive_strategy_lab)
-    macro_radar = MacroWeatherRadar()
+    macro_radar = MacroWeatherRadar(
+        state_path=runtime_state.state_dir / "macro_radar_mode.json",
+    )
     trader.bind_macro_radar(macro_radar)
     if runtime_state.parallel_tiers is not None and callable(
         getattr(runtime_state.parallel_tiers, "bind_adaptive_strategy_lab", None)

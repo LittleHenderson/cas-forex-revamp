@@ -910,15 +910,22 @@ class ParallelTierEngine:
                                         tid,
                                     ),
                                 )
+                                closed_stage_t = str(pos["protection_stage"] or "INITIAL_SL").strip().upper()
+                                tier_scratch = (
+                                    net_pnl < Decimal("0")
+                                    and closed_stage_t in ("BREAKEVEN_LOCKED", "TRAILING_PROFIT", "TRAILING_ACTIVE")
+                                    and (-net_pnl) <= max(Decimal("5.00"), (balance * Decimal("0.0015")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+                                )
                                 if (
                                     net_pnl < Decimal("0")
+                                    and not tier_scratch
                                     and self._demo_high_growth.enabled
                                     and self._demo_high_growth.post_loss_cooldown_seconds > 0
                                 ):
                                     self._tier_symbol_loss_cooldown_until[(tid, sym)] = ts_dt + timedelta(
                                         seconds=self._demo_high_growth.post_loss_cooldown_seconds
                                     )
-                                pending_closes.append((f"{tid}:{pos['ticket']}", sym, str(pos["ticket"]), net_pnl, balance))
+                                pending_closes.append((f"{tid}:{pos['ticket']}", sym, str(pos["ticket"]), net_pnl, balance, tier_scratch))
                                 acct = conn.execute("SELECT * FROM tier_accounts WHERE tier_id = ?", (tid,)).fetchone()
                                 continue
 
@@ -935,6 +942,14 @@ class ParallelTierEngine:
                                 init_sl_dist = abs(entry_p - sl_p)
                             else:
                                 init_sl_dist = Decimal("0")
+                            is_fx_pt = sym not in INDEX_INSTRUMENTS
+                            pt_unit = Decimal("0.01") if sym.endswith("JPY") else Decimal("0.0001")
+                            spread_pt = max(Decimal("0"), ask - bid)
+                            fx_fee_pad = Decimal("0")
+                            if is_fx_pt and init_sl_dist > Decimal("0"):
+                                raw_fx_pad = max(pt_unit * Decimal("2.5"), spread_pt * Decimal("1.5") + pt_unit * Decimal("1.5"))
+                                max_fx_pad = max(t_sz, (init_sl_dist * Decimal("0.45")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                fx_fee_pad = min(max(t_sz, raw_fx_pad.quantize(t_sz, rounding=ROUND_HALF_UP)), max_fx_pad)
                             be_trig = Decimal("10.00") if sym in INDEX_INSTRUMENTS else t_sz * Decimal("120")
                             be_off = Decimal("1.50") if sym in INDEX_INSTRUMENTS else t_sz * Decimal("10")
                             trail_act = Decimal("22.00") if sym in INDEX_INSTRUMENTS else t_sz * Decimal("220")
@@ -944,17 +959,39 @@ class ParallelTierEngine:
                                 trail_act = (trail_act * DEMO_HIGH_GROWTH_TRAIL_SCALE).quantize(t_sz, rounding=ROUND_HALF_UP)
                                 trail_dist = (trail_dist * DEMO_HIGH_GROWTH_TRAIL_SCALE).quantize(t_sz, rounding=ROUND_HALF_UP)
                                 if init_sl_dist > Decimal("0"):
-                                    be_trig = max(be_trig, (init_sl_dist * Decimal("1.00")).quantize(t_sz, rounding=ROUND_HALF_UP))
-                                    be_off = max(be_off, (init_sl_dist * Decimal("0.15")).quantize(t_sz, rounding=ROUND_HALF_UP))
-                                    trail_act = max(trail_act, (init_sl_dist * Decimal("1.50")).quantize(t_sz, rounding=ROUND_HALF_UP))
-                                    trail_dist = max(trail_dist, (init_sl_dist * Decimal("0.75")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                    if is_fx_pt:
+                                        be_trig = max(t_sz, (init_sl_dist * Decimal("1.00")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                        be_off = max(t_sz, fx_fee_pad, (init_sl_dist * Decimal("0.18")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                        trail_act = max(t_sz, (init_sl_dist * Decimal("1.50")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                        trail_dist = max(t_sz, (init_sl_dist * Decimal("0.75")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                    else:
+                                        be_trig = max(be_trig, (init_sl_dist * Decimal("1.00")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                        be_off = max(be_off, (init_sl_dist * Decimal("0.15")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                        trail_act = max(trail_act, (init_sl_dist * Decimal("1.50")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                        trail_dist = max(trail_dist, (init_sl_dist * Decimal("0.75")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                    if excursion >= (init_sl_dist * Decimal("2.20")):
+                                        trail_dist = max(t_sz, (init_sl_dist * Decimal("0.35")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                    elif excursion >= (init_sl_dist * Decimal("1.80")):
+                                        trail_dist = max(t_sz, (init_sl_dist * Decimal("0.50")).quantize(t_sz, rounding=ROUND_HALF_UP))
                             elif init_sl_dist > Decimal("0"):
-                                be_trig = max(be_trig, (init_sl_dist * Decimal("0.54")).quantize(t_sz, rounding=ROUND_HALF_UP))
-                                trail_act = max(trail_act, (init_sl_dist * Decimal("1.00")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                if is_fx_pt:
+                                    be_trig = max(t_sz, (init_sl_dist * Decimal("0.54")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                    be_off = max(be_off, fx_fee_pad, (init_sl_dist * Decimal("0.18")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                    trail_act = max(t_sz, (init_sl_dist * Decimal("1.00")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                    trail_dist = max(t_sz, (init_sl_dist * Decimal("0.50")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                    if excursion >= (init_sl_dist * Decimal("1.80")):
+                                        trail_dist = max(t_sz, (init_sl_dist * Decimal("0.35")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                else:
+                                    be_trig = max(be_trig, (init_sl_dist * Decimal("0.54")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                    trail_act = max(trail_act, (init_sl_dist * Decimal("1.00")).quantize(t_sz, rounding=ROUND_HALF_UP))
+
+                            eff_be_trig_pt = be_trig
+                            if init_sl_dist > Decimal("0") and getattr(self, "_adaptive_lab", None) is not None:
+                                eff_be_trig_pt = min(be_trig, max(t_sz, (init_sl_dist * Decimal("0.68")).quantize(t_sz, rounding=ROUND_HALF_UP)))
 
                             new_sl = sl_p
                             new_stage = str(pos["protection_stage"])
-                            if excursion >= be_trig:
+                            if excursion >= eff_be_trig_pt:
                                 cand_be = (entry_p + be_off if side is Side.BUY else entry_p - be_off).quantize(t_sz, rounding=ROUND_HALF_UP)
                                 if side is Side.BUY and cand_be < bid - t_sz and cand_be > new_sl:
                                     new_sl = cand_be
@@ -962,6 +999,15 @@ class ParallelTierEngine:
                                 elif side is Side.SELL and cand_be > ask + t_sz and cand_be < new_sl:
                                     new_sl = cand_be
                                     new_stage = "BREAKEVEN_LOCKED"
+                            if init_sl_dist > Decimal("0") and getattr(self, "_adaptive_lab", None) is not None and excursion >= (init_sl_dist * Decimal("1.15")):
+                                mid_pts_pt = max(be_off, (init_sl_dist * Decimal("0.50")).quantize(t_sz, rounding=ROUND_HALF_UP))
+                                cand_mid_pt = (entry_p + mid_pts_pt if side is Side.BUY else entry_p - mid_pts_pt).quantize(t_sz, rounding=ROUND_HALF_UP)
+                                if side is Side.BUY and cand_mid_pt < bid - t_sz and cand_mid_pt > new_sl:
+                                    new_sl = cand_mid_pt
+                                    new_stage = "TRAILING_PROFIT"
+                                elif side is Side.SELL and cand_mid_pt > ask + t_sz and cand_mid_pt < new_sl:
+                                    new_sl = cand_mid_pt
+                                    new_stage = "TRAILING_PROFIT"
                             if excursion >= trail_act:
                                 cand_tr = (peak - trail_dist if side is Side.BUY else peak + trail_dist).quantize(t_sz, rounding=ROUND_HALF_UP)
                                 if side is Side.BUY and cand_tr < bid - t_sz and cand_tr > new_sl:
@@ -991,7 +1037,7 @@ class ParallelTierEngine:
                         raise
 
                     # Propagate committed closes to external stores outside any write transaction on self.db_path
-                    for close_trade_id, close_sym, close_ticket, net_pnl, post_balance in pending_closes:
+                    for close_trade_id, close_sym, close_ticket, net_pnl, post_balance, close_is_scratch in pending_closes:
                         self._vaults[tid].record_realized_close(
                             trade_id=close_trade_id,
                             symbol=close_sym,
@@ -1000,7 +1046,12 @@ class ParallelTierEngine:
                             occurred_at=ts_dt,
                         )
                         self._quotas[tid].record_realized_trade(
-                            net_pnl, symbol=close_sym, ticket=close_ticket, starting_equity=post_balance, now=ts_dt
+                            net_pnl,
+                            symbol=close_sym,
+                            ticket=close_ticket,
+                            starting_equity=post_balance,
+                            now=ts_dt,
+                            is_breakeven_scratch=close_is_scratch,
                         )
 
                     equity = balance + open_unrealized

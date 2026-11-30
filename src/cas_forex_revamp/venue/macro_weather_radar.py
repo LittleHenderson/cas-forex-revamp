@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
+import os
+from pathlib import Path
 import re
 import ssl
 from threading import RLock
@@ -375,6 +377,7 @@ class MacroWeatherRadar:
         max_wire_bytes: int = MAX_RADAR_WIRE_BYTES,
         transport: Callable[[str, float, int], bytes] | None = None,
         clock: Callable[[], datetime] | None = None,
+        state_path: str | Path | None = None,
     ) -> None:
         clean_host = str(kalshi_base_host or "").strip().lower()
         if clean_host not in ("api.elections.kalshi.com", "external-api.kalshi.com"):
@@ -402,6 +405,9 @@ class MacroWeatherRadar:
         self._max_wire_bytes = integer(max_wire_bytes, "max_wire_bytes", minimum=1024)
         self._transport = transport
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._state_path: Path | None = Path(state_path) if state_path is not None else None
+        if self._state_path is not None:
+            self._load_persisted_mode()
 
         self._lock = RLock()
         self._history: dict[str, deque[tuple[datetime, Decimal]]] = {}
@@ -437,6 +443,53 @@ class MacroWeatherRadar:
         with self._lock:
             return self._enabled
 
+    def _load_persisted_mode(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            if self._state_path.is_symlink() or not self._state_path.exists():
+                return
+            raw = self._state_path.read_text(encoding="utf-8")
+            if len(raw) > 4096:
+                return
+            doc = json.loads(raw)
+            if not isinstance(doc, dict):
+                return
+            persisted_mode = str(doc.get("enforcement_mode") or "").strip().upper()
+            if persisted_mode in VALID_ENFORCEMENT_MODES:
+                self._enforcement_mode = persisted_mode
+            persisted_enabled = doc.get("enabled")
+            if type(persisted_enabled) is bool:
+                self._enabled = persisted_enabled
+        except (OSError, ValueError, TypeError):
+            return
+
+    def _save_persisted_mode_unlocked(self) -> None:
+        if self._state_path is None:
+            return
+        payload = json.dumps(
+            {
+                "schema": "cas-forex.macro-radar-mode/1",
+                "enforcement_mode": self._enforcement_mode,
+                "enabled": bool(self._enabled),
+                "updated_at": self._last_mode_updated_at,
+                "updated_by": self._last_mode_updated_by,
+            },
+            indent=2,
+            sort_keys=True,
+        ) + "\n"
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            if self._state_path.is_symlink():
+                return
+            tmp_path = self._state_path.with_suffix(".json.tmp")
+            if tmp_path.is_symlink():
+                return
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, self._state_path)
+        except OSError:
+            return
+
     def set_enforcement_mode(self, mode: str, *, actor: str = "owner") -> dict[str, Any]:
         norm = str(mode or "").strip().upper()
         if norm not in VALID_ENFORCEMENT_MODES:
@@ -446,6 +499,7 @@ class MacroWeatherRadar:
             self._enforcement_mode = norm
             self._last_mode_updated_at = _iso_utc(self._clock())
             self._last_mode_updated_by = clean_actor
+            self._save_persisted_mode_unlocked()
         return self.snapshot()
 
     def set_enabled(self, enabled: bool, *, actor: str = "owner") -> dict[str, Any]:
@@ -456,6 +510,7 @@ class MacroWeatherRadar:
             self._enabled = enabled
             self._last_mode_updated_at = _iso_utc(self._clock())
             self._last_mode_updated_by = clean_actor
+            self._save_persisted_mode_unlocked()
         return self.snapshot()
 
     def _fetch_bytes(self, url: str) -> bytes:

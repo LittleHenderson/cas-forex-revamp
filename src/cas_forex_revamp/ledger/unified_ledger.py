@@ -812,6 +812,7 @@ class UnifiedRealTimeLedger:
         session_date: str,
         pnl_delta: Decimal,
         is_adjustment: bool,
+        is_breakeven_scratch: bool = False,
         mode_before: LedgerMode,
         mode_after: LedgerMode,
         ts: str,
@@ -861,6 +862,8 @@ class UnifiedRealTimeLedger:
             if pnl_delta >= Decimal("0.00"):
                 win_count += 1
                 consec_losses = 0
+            elif is_breakeven_scratch:
+                pass
             else:
                 loss_count += 1
                 consec_losses += 1
@@ -958,6 +961,7 @@ class UnifiedRealTimeLedger:
         session_date: str | None = None,
         regional_session: RegionalSession | str | None = None,
         is_adjustment: bool = False,
+        is_breakeven_scratch: bool = False,
         note: str | None = None,
     ) -> LedgerSnapshot:
         """Atomically record a realized trade close or adjustment (idempotent by trade_id / event_id)."""
@@ -1026,6 +1030,7 @@ class UnifiedRealTimeLedger:
                         session_date=eff_sdate,
                         pnl_delta=pnl_q,
                         is_adjustment=bool(is_adjustment),
+                        is_breakeven_scratch=bool(is_breakeven_scratch),
                         mode_before=before["mode"],
                         mode_after=after["mode"],
                         ts=ts,
@@ -1215,6 +1220,8 @@ class UnifiedRealTimeLedger:
                 return self.snapshot(now_utc=occ_dt)
             if ev_type in {"FILL", "PARTIAL_FILL"} and pnl_dec == Decimal("0"):
                 return self.snapshot(now_utc=occ_dt)
+        raw_reason = event.get("reason") if isinstance(event, Mapping) else getattr(event, "reason", "")
+        is_scratch_ev = str(raw_reason or "").strip().upper() == "BREAKEVEN_SCRATCH"
         return self.record_realized_trade(
             trade_id=str(raw_eid),
             event_id=str(raw_eid),
@@ -1222,6 +1229,7 @@ class UnifiedRealTimeLedger:
             broker_id=str(raw_brk),
             realized_pnl_usd=pnl_dec,
             occurred_at=occ_dt,
+            is_breakeven_scratch=is_scratch_ev,
         )
 
     def record_disbursement(
