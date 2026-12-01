@@ -69,10 +69,15 @@ from cas_forex_revamp.valve.aggression_dial import (
     MIN_CONSTITUTIONAL_VALVE_PROB,
     resolve_effective_params as resolve_dial_effective_params,
 )
+import re
 from cas_forex_revamp.valve.daily_quota import (
     QUOTA_STATUS_LOCKED,
     QUOTA_STATUS_LOSS_TRIPPED,
     DailyQuotaGovernanceStore,
+    _coerce_utc_datetime,
+    _la_zone,
+    forex_session_label_for_utc,
+    format_pacific_timestamp,
 )
 from cas_forex_revamp.valve.tks_meta_valve_controller import (
     DEFAULT_MAX_DRAWDOWN_PCT,
@@ -2022,3 +2027,369 @@ class ParallelTierEngine:
                     "audit_head_sha256": str(dial_snap["audit_head_sha256"]),
                 }
             return out
+
+    def calendar_snapshot(
+        self,
+        *,
+        month: str | None = None,
+        tier_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a strictly read-only Pacific-Time Tier Performance Calendar across all 5 tiers."""
+        valid_tier_ids = {s.tier_id for s in self._specs}
+        sel_tier = "ALL" if tier_id is None or not str(tier_id).strip() else str(tier_id).strip().upper()
+        if sel_tier != "ALL" and sel_tier not in valid_tier_ids:
+            raise ContractError(f"Unsupported tier_id {tier_id!r}; expected ALL or one of {sorted(valid_tier_ids)}")
+
+        sel_month_req: str | None = None
+        if month is not None and str(month).strip():
+            raw_m = str(month).strip()
+            if not re.fullmatch(r"20\d{2}-(?:0[1-9]|1[0-2])", raw_m):
+                raise ContractError(f"Invalid month {month!r}; expected YYYY-MM")
+            sel_month_req = raw_m
+
+        la_tz = _la_zone()
+        now_pt = _coerce_utc_datetime(self._clock()).astimezone(la_tz)
+        fallback_month = now_pt.strftime("%Y-%m")
+
+        spec_labels = {s.tier_id: s.label for s in self._specs}
+        spec_order = [s.tier_id for s in self._specs]
+
+        with self._lock, closing(self._connect_ro()) as conn:
+            acct_rows = conn.execute(
+                "SELECT tier_id, label, starting_capital_usd, balance_usd, equity_usd FROM tier_accounts"
+            ).fetchall()
+            acct_map = {str(r["tier_id"]): r for r in acct_rows}
+            closed_rows = conn.execute(
+                """
+                SELECT trade_id, tier_id, symbol, side, units, entry_price, exit_price,
+                       commission_usd, net_pnl_usd, close_reason, opened_at, closed_at
+                FROM tier_closed_trades
+                ORDER BY closed_at DESC, trade_id DESC
+                """
+            ).fetchall()
+
+        parsed_rows: list[dict[str, Any]] = []
+        months_seen: set[str] = set()
+        for r in closed_rows:
+            tid = str(r["tier_id"])
+            if tid not in valid_tier_ids:
+                continue
+            closed_utc_str = str(r["closed_at"])
+            opened_utc_str = str(r["opened_at"])
+            try:
+                closed_utc_dt = _coerce_utc_datetime(closed_utc_str)
+            except (ValueError, TypeError):
+                logger.warning("Skipping malformed closed_at timestamp in calendar_snapshot for trade_id=%s", r["trade_id"])
+                continue
+            closed_pt = closed_utc_dt.astimezone(la_tz)
+            pt_month = closed_pt.strftime("%Y-%m")
+            pt_date = closed_pt.strftime("%Y-%m-%d")
+            pt_abbr = closed_pt.tzname() or "PT"
+            pt_time = f"{closed_pt.strftime('%I:%M:%S %p')} {pt_abbr}"
+            pt_full = format_pacific_timestamp(closed_utc_dt)
+            try:
+                opened_pt_full = format_pacific_timestamp(opened_utc_str)
+            except (ValueError, TypeError):
+                opened_pt_full = opened_utc_str
+            hr_u = closed_utc_dt.hour
+            if hr_u >= 22 or hr_u < 7:
+                sess_code, sess_short = "ASIA", "Asia"
+            elif 7 <= hr_u < 12:
+                sess_code, sess_short = "LONDON", "London"
+            else:
+                sess_code, sess_short = "NEW_YORK", "New York"
+            sess_long = forex_session_label_for_utc(closed_utc_dt)
+            net_d = Decimal(str(r["net_pnl_usd"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            comm_d = Decimal(str(r["commission_usd"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            months_seen.add(pt_month)
+            parsed_rows.append(
+                {
+                    "trade_id": str(r["trade_id"]),
+                    "tier_id": tid,
+                    "tier_label": str(acct_map[tid]["label"]) if tid in acct_map else spec_labels.get(tid, tid),
+                    "symbol": str(r["symbol"]).upper(),
+                    "side": str(r["side"]).upper(),
+                    "units": str(r["units"]),
+                    "entry_price": str(r["entry_price"]),
+                    "exit_price": str(r["exit_price"]),
+                    "commission_usd": f"{comm_d:.2f}",
+                    "net_pnl_usd": f"{net_d:.2f}",
+                    "_net_dec": net_d,
+                    "close_reason": str(r["close_reason"]),
+                    "opened_at_utc": opened_utc_str,
+                    "opened_at_pacific": opened_pt_full,
+                    "closed_at_utc": closed_utc_str,
+                    "closed_at_pacific": pt_full,
+                    "date_pacific": pt_date,
+                    "time_pacific": pt_time,
+                    "month_pacific": pt_month,
+                    "weekday_label": closed_pt.strftime("%a"),
+                    "day_of_month": int(closed_pt.day),
+                    "session": sess_code,
+                    "session_label": sess_short,
+                    "session_window_label": sess_long,
+                }
+            )
+
+        if sel_month_req is not None:
+            selected_month = sel_month_req
+        elif months_seen:
+            selected_month = max(months_seen)
+        else:
+            selected_month = fallback_month
+        months_seen.add(selected_month)
+        available_months = sorted(months_seen, reverse=True)
+
+        # Compute per-tier monthly stats across ALL 5 tiers for the selected month
+        tier_month_acc: dict[str, dict[str, Any]] = {
+            tid: {
+                "net": Decimal("0.00"),
+                "won": Decimal("0.00"),
+                "lost": Decimal("0.00"),
+                "wins": 0,
+                "losses": 0,
+                "breakeven": 0,
+                "trades": 0,
+            }
+            for tid in spec_order
+        }
+        month_rows_all_tiers = [x for x in parsed_rows if x["month_pacific"] == selected_month]
+        for x in month_rows_all_tiers:
+            t_acc = tier_month_acc[x["tier_id"]]
+            nd = x["_net_dec"]
+            t_acc["trades"] += 1
+            t_acc["net"] += nd
+            if nd > Decimal("0"):
+                t_acc["wins"] += 1
+                t_acc["won"] += nd
+            elif nd < Decimal("0"):
+                t_acc["losses"] += 1
+                t_acc["lost"] += nd
+            else:
+                t_acc["breakeven"] += 1
+
+        tiers_out: list[dict[str, Any]] = []
+        for tid in spec_order:
+            acct = acct_map.get(tid)
+            t_acc = tier_month_acc[tid]
+            tiers_out.append(
+                {
+                    "tier_id": tid,
+                    "label": str(acct["label"]) if acct is not None else spec_labels.get(tid, tid),
+                    "starting_capital_usd": str(acct["starting_capital_usd"]) if acct is not None else "0.00",
+                    "balance_usd": str(acct["balance_usd"]) if acct is not None else "0.00",
+                    "equity_usd": str(acct["equity_usd"]) if acct is not None else "0.00",
+                    "month_net_pnl_usd": f"{t_acc['net']:.2f}",
+                    "month_gross_won_usd": f"{t_acc['won']:.2f}",
+                    "month_gross_lost_usd": f"{t_acc['lost']:.2f}",
+                    "month_wins": int(t_acc["wins"]),
+                    "month_losses": int(t_acc["losses"]),
+                    "month_breakeven": int(t_acc["breakeven"]),
+                    "month_trades": int(t_acc["trades"]),
+                }
+            )
+
+        # Filter to selected tier (or ALL 5 tiers) for calendar grid & monthly breakdown
+        filtered_rows = (
+            month_rows_all_tiers
+            if sel_tier == "ALL"
+            else [x for x in month_rows_all_tiers if x["tier_id"] == sel_tier]
+        )
+
+        m_net = Decimal("0.00")
+        m_won = Decimal("0.00")
+        m_lost = Decimal("0.00")
+        m_wins = 0
+        m_losses = 0
+        m_be = 0
+        m_by_sess: dict[str, dict[str, Any]] = {
+            sc: {"session": sc, "label": sl, "trades": 0, "wins": 0, "losses": 0, "breakeven": 0, "net": Decimal("0.00")}
+            for sc, sl in (("ASIA", "Asia"), ("LONDON", "London"), ("NEW_YORK", "New York"))
+        }
+
+        days_map: dict[str, dict[str, Any]] = {}
+        month_trades_emitted = 0
+        max_month_trades = 600
+        max_day_trades = 250
+
+        for x in filtered_rows:
+            nd = x["_net_dec"]
+            m_net += nd
+            if nd > Decimal("0"):
+                m_wins += 1
+                m_won += nd
+            elif nd < Decimal("0"):
+                m_losses += 1
+                m_lost += nd
+            else:
+                m_be += 1
+
+            sc = x["session"]
+            ms = m_by_sess[sc]
+            ms["trades"] += 1
+            ms["net"] += nd
+            if nd > Decimal("0"):
+                ms["wins"] += 1
+            elif nd < Decimal("0"):
+                ms["losses"] += 1
+            else:
+                ms["breakeven"] += 1
+
+            dkey = x["date_pacific"]
+            day_acc = days_map.get(dkey)
+            if day_acc is None:
+                day_acc = {
+                    "date": dkey,
+                    "day_of_month": x["day_of_month"],
+                    "weekday_label": x["weekday_label"],
+                    "net": Decimal("0.00"),
+                    "won": Decimal("0.00"),
+                    "lost": Decimal("0.00"),
+                    "trades_count": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "breakeven": 0,
+                    "sessions_set": set(),
+                    "markets_set": set(),
+                    "by_session": {
+                        s_code: {"session": s_code, "label": s_lbl, "trades": 0, "wins": 0, "losses": 0, "net": Decimal("0.00")}
+                        for s_code, s_lbl in (("ASIA", "Asia"), ("LONDON", "London"), ("NEW_YORK", "New York"))
+                    },
+                    "trades": [],
+                    "trades_truncated": False,
+                }
+                days_map[dkey] = day_acc
+
+            day_acc["trades_count"] += 1
+            day_acc["net"] += nd
+            if nd > Decimal("0"):
+                day_acc["wins"] += 1
+                day_acc["won"] += nd
+            elif nd < Decimal("0"):
+                day_acc["losses"] += 1
+                day_acc["lost"] += nd
+            else:
+                day_acc["breakeven"] += 1
+            day_acc["sessions_set"].add(sc)
+            day_acc["markets_set"].add(x["symbol"])
+
+            ds = day_acc["by_session"][sc]
+            ds["trades"] += 1
+            ds["net"] += nd
+            if nd > Decimal("0"):
+                ds["wins"] += 1
+            elif nd < Decimal("0"):
+                ds["losses"] += 1
+
+            if len(day_acc["trades"]) < max_day_trades and month_trades_emitted < max_month_trades:
+                month_trades_emitted += 1
+                day_acc["trades"].append(
+                    {
+                        "trade_id": x["trade_id"],
+                        "tier_id": x["tier_id"],
+                        "tier_label": x["tier_label"],
+                        "symbol": x["symbol"],
+                        "side": x["side"],
+                        "session": x["session"],
+                        "session_label": x["session_label"],
+                        "date_pacific": x["date_pacific"],
+                        "time_pacific": x["time_pacific"],
+                        "closed_at_pacific": x["closed_at_pacific"],
+                        "closed_at_utc": x["closed_at_utc"],
+                        "opened_at_pacific": x["opened_at_pacific"],
+                        "net_pnl_usd": x["net_pnl_usd"],
+                        "commission_usd": x["commission_usd"],
+                        "entry_price": x["entry_price"],
+                        "exit_price": x["exit_price"],
+                        "close_reason": x["close_reason"],
+                    }
+                )
+            else:
+                day_acc["trades_truncated"] = True
+
+        days_out: list[dict[str, Any]] = []
+        best_day_date: str | None = None
+        best_day_net: Decimal | None = None
+        worst_day_date: str | None = None
+        worst_day_net: Decimal | None = None
+        for dkey in sorted(days_map.keys()):
+            da = days_map[dkey]
+            d_net = da["net"]
+            if best_day_net is None or d_net > best_day_net:
+                best_day_net = d_net
+                best_day_date = dkey
+            if worst_day_net is None or d_net < worst_day_net:
+                worst_day_net = d_net
+                worst_day_date = dkey
+            sess_ordered = [s for s in ("ASIA", "LONDON", "NEW_YORK") if s in da["sessions_set"]]
+            days_out.append(
+                {
+                    "date": da["date"],
+                    "day_of_month": da["day_of_month"],
+                    "weekday_label": da["weekday_label"],
+                    "net_pnl_usd": f"{d_net:.2f}",
+                    "gross_won_usd": f"{da['won']:.2f}",
+                    "gross_lost_usd": f"{da['lost']:.2f}",
+                    "trades_count": int(da["trades_count"]),
+                    "wins": int(da["wins"]),
+                    "losses": int(da["losses"]),
+                    "breakeven": int(da["breakeven"]),
+                    "sessions": sess_ordered,
+                    "markets": sorted(da["markets_set"]),
+                    "session_breakdown": {
+                        sc: {
+                            "session": sc,
+                            "label": sv["label"],
+                            "trades": int(sv["trades"]),
+                            "wins": int(sv["wins"]),
+                            "losses": int(sv["losses"]),
+                            "net_pnl_usd": f"{sv['net']:.2f}",
+                        }
+                        for sc, sv in da["by_session"].items()
+                    },
+                    "trades": da["trades"],
+                    "trades_truncated": bool(da["trades_truncated"]),
+                }
+            )
+
+        m_total = m_wins + m_losses + m_be
+        m_wr = (
+            (Decimal(m_wins) * Decimal("100") / Decimal(m_total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if m_total > 0
+            else Decimal("0.00")
+        )
+        return {
+            "schema": "cas-forex.tier-calendar/1",
+            "timezone": "America/Los_Angeles",
+            "selected_month": selected_month,
+            "selected_tier_id": sel_tier,
+            "available_months": available_months,
+            "tiers": tiers_out,
+            "month_summary": {
+                "total_trades": int(m_total),
+                "wins": int(m_wins),
+                "losses": int(m_losses),
+                "breakeven": int(m_be),
+                "win_rate_pct": f"{m_wr:.2f}",
+                "net_pnl_usd": f"{m_net:.2f}",
+                "gross_won_usd": f"{m_won:.2f}",
+                "gross_lost_usd": f"{m_lost:.2f}",
+                "best_day_date": best_day_date,
+                "best_day_net_usd": None if best_day_net is None else f"{best_day_net:.2f}",
+                "worst_day_date": worst_day_date,
+                "worst_day_net_usd": None if worst_day_net is None else f"{worst_day_net:.2f}",
+                "by_session": {
+                    sc: {
+                        "session": sc,
+                        "label": sv["label"],
+                        "trades": int(sv["trades"]),
+                        "wins": int(sv["wins"]),
+                        "losses": int(sv["losses"]),
+                        "breakeven": int(sv["breakeven"]),
+                        "net_pnl_usd": f"{sv['net']:.2f}",
+                    }
+                    for sc, sv in m_by_sess.items()
+                },
+            },
+            "days": days_out,
+        }

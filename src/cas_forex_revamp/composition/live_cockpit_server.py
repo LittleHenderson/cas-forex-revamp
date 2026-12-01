@@ -1744,6 +1744,7 @@ _KNOWN_METRICS_ROUTES: frozenset[str] = frozenset({
     "/api/audit-verify",
     "/api/metrics",
     "/api/parallel-tiers",
+    "/api/parallel-tiers/calendar",
     "/api/index-stream",
     "/api/market-events",
     "/api/boot",
@@ -3963,6 +3964,27 @@ class LoopbackCockpitServer:
                         except Exception as exc:
                             outer._last_routing_error = type(exc).__name__
                             self._write_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Parallel tiers unavailable"})
+                        return
+                    if route == "/api/parallel-tiers/calendar":
+                        if outer._parallel_tiers is None:
+                            self._write_json(HTTPStatus.NOT_FOUND, {"error": "Parallel Tier Engine not configured"})
+                            return
+                        try:
+                            qmap_cal = urllib.parse.parse_qs(parsed.query, keep_blank_values=False) if parsed.query else {}
+                            raw_month = (qmap_cal.get("month") or [None])[0]
+                            raw_tier = (qmap_cal.get("tier_id") or [None])[0]
+                            calsnap = assert_safe_ai_catalog_payload(
+                                outer._parallel_tiers.calendar_snapshot(
+                                    month=raw_month,
+                                    tier_id=raw_tier,
+                                )
+                            )
+                            self._write_json(HTTPStatus.OK, calsnap)
+                        except ContractError as exc:
+                            self._write_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        except Exception as exc:
+                            outer._last_routing_error = type(exc).__name__
+                            self._write_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Tier calendar unavailable"})
                         return
                     if route == "/api/aggression-dial":
                         if outer._aggression_dial is None:
