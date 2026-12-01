@@ -102,6 +102,14 @@ import {
   patchMacroWeatherRadarPanelInPlace,
 } from './macro-radar-panel.mjs';
 import {
+  MAX_TIER_CALENDAR_BYTES,
+  STATIC_TIER_CALENDAR,
+  createDefaultTierCalendarUiState,
+  normalizeTierCalendar,
+  resolveCockpitTierCalendar,
+  patchTierCalendarPanelInPlace,
+} from './tier-calendar-panel.mjs';
+import {
   attachScrollActivityListeners,
   captureScrollSnapshot,
   createScrollActivityGuard,
@@ -243,6 +251,8 @@ let state = {
   aiStrategyLab: STATIC_AI_STRATEGY_LAB,
   learnGuide: createDefaultLearnState(),
   macroRadar: STATIC_MACRO_RADAR,
+  tierCalendar: STATIC_TIER_CALENDAR,
+  tierCalendarUi: createDefaultTierCalendarUiState(),
   unlockDraft: '',
   unlockKeyVisible: false,
   sessionScope: initialSessionScope,
@@ -892,6 +902,7 @@ async function readAiCockpitFeeds() {
   await readDemoHighGrowth();
   await readAiStrategyLab();
   await readMacroRadar();
+  await readTierCalendar();
 }
 
 const LIVE_COCKPIT_POLL_MS = 4000;
@@ -943,6 +954,34 @@ async function readMacroRadar() {
     const rawMr = await readStatic(new URL('/api/macro-radar', window.location.origin), MAX_AI_PAYLOAD_BYTES);
     state.macroRadar = normalizeMacroRadar(parseUniqueJSON(rawMr, MAX_AI_PAYLOAD_BYTES));
   } catch { /* Keep prior verified Macro Weather Radar snapshot. */ }
+}
+
+async function readTierCalendar() {
+  try {
+    const url = new URL('/api/parallel-tiers/calendar', window.location.origin);
+    const tierId = String(state.tierCalendarUi?.selectedTierId || 'ALL');
+    const month = String(state.tierCalendarUi?.selectedMonth || '');
+    if (tierId && tierId !== 'ALL') url.searchParams.set('tier_id', tierId);
+    if (/^\d{4}-\d{2}$/.test(month)) url.searchParams.set('month', month);
+    const rawCal = await readStatic(url, MAX_TIER_CALENDAR_BYTES);
+    const norm = normalizeTierCalendar(parseUniqueJSON(rawCal, MAX_TIER_CALENDAR_BYTES));
+    state.tierCalendar = norm;
+    if (norm.selectedMonth && !state.tierCalendarUi.selectedMonth) {
+      state.tierCalendarUi = { ...state.tierCalendarUi, selectedMonth: norm.selectedMonth };
+    }
+  } catch { /* Keep prior verified Tier Performance Calendar snapshot. */ }
+}
+
+function syncTierCalendarDom(focusSelector = null) {
+  const scrollSnap = captureScrollSnapshot(document, window);
+  const panelEl = root.querySelector('[data-tier-calendar="true"]');
+  if (panelEl) {
+    patchTierCalendarPanelInPlace(panelEl, resolveCockpitTierCalendar(state), state.tierCalendarUi);
+    if (focusSelector) {
+      panelEl.querySelector(focusSelector)?.focus({ preventScroll: true });
+    }
+  }
+  restoreScrollPosition(scrollSnap);
 }
 
 function syncMacroRadarDom(focusSelector = null) {
@@ -1189,6 +1228,7 @@ async function pollLiveCockpitState() {
     await readDemoHighGrowth();
     await readAiStrategyLab();
     await readMacroRadar();
+    await readTierCalendar();
     try {
       const rawTg = await readStatic(new URL('/api/telegram-alerts', window.location.origin), MAX_AI_PAYLOAD_BYTES);
       state.telegramAlerts = parseUniqueJSON(rawTg, MAX_AI_PAYLOAD_BYTES);
@@ -1200,6 +1240,7 @@ async function pollLiveCockpitState() {
     syncOptionBDemoDom();
     syncDemoHighGrowthDom();
     syncMacroRadarDom();
+    syncTierCalendarDom();
     const curFeed = root.querySelector('[data-tactical-live-feed="true"]');
     if (curFeed) {
       const nxtFeed = new DOMParser().parseFromString(renderLiveFeedStrip(state), 'text/html').body.firstElementChild;
@@ -1990,6 +2031,30 @@ root.addEventListener('click', (event) => {
       { action: 'REFRESH_NOW' },
       '[data-mr-action="REFRESH_NOW"]',
     );
+    return;
+  }
+  if (target.dataset.tcTier && /^[A-Z0-9_]+$/.test(target.dataset.tcTier)) {
+    const nextTier = target.dataset.tcTier;
+    state.tierCalendarUi = { ...state.tierCalendarUi, selectedTierId: nextTier };
+    void readTierCalendar().then(() => syncTierCalendarDom(`[data-tc-tier="${nextTier}"]`));
+    return;
+  }
+  if (target.dataset.tcMonth && /^\d{4}-\d{2}$/.test(target.dataset.tcMonth)) {
+    const nextMonth = target.dataset.tcMonth;
+    state.tierCalendarUi = { ...state.tierCalendarUi, selectedMonth: nextMonth, selectedDate: '' };
+    void readTierCalendar().then(() => syncTierCalendarDom('[data-tc-month]'));
+    return;
+  }
+  if (target.dataset.tcSession && /^[A-Z_]+$/.test(target.dataset.tcSession)) {
+    const nextSession = target.dataset.tcSession;
+    state.tierCalendarUi = { ...state.tierCalendarUi, selectedSession: nextSession };
+    syncTierCalendarDom(`[data-tc-session="${nextSession}"]`);
+    return;
+  }
+  if (target.dataset.tcDate && /^\d{4}-\d{2}-\d{2}$/.test(target.dataset.tcDate)) {
+    const nextDate = target.dataset.tcDate;
+    state.tierCalendarUi = { ...state.tierCalendarUi, selectedDate: nextDate };
+    syncTierCalendarDom(`[data-tc-date="${nextDate}"]`);
     return;
   }
   if (target.dataset.slAction === 'LEAVE_OWNER_NOTE') {
