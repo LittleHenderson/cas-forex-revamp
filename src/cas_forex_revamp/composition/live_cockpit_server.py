@@ -64,6 +64,7 @@ from cas_forex_revamp.operator.telegram_alert_notifier import TelegramAlertNotif
 from cas_forex_revamp.composition.autonomous_trader import build_enriched_compounding_payload
 from cas_forex_revamp.composition.option_b_paper_runner import OptionBPaperDemoRunner
 from cas_forex_revamp.strategy.adaptive_strategy_lab import AdaptiveStrategyLab
+from cas_forex_revamp.composition.wave_r9_chart_eye import WaveR9AdvisoryChartEye
 from cas_forex_revamp.risk.demo_high_growth_profile import (
     DEMO_HIGH_GROWTH_FORBIDDEN_LIVE_CODE,
     DemoHighGrowthProfile,
@@ -1779,6 +1780,7 @@ _KNOWN_METRICS_ROUTES: frozenset[str] = frozenset({
     "/api/telegram-alerts",
     "/api/ai-strategy-lab",
     "/api/macro-radar",
+    "/api/wave-r9-chart-eye",
 })
 
 _CONTENT_TYPES: dict[str, str] = {
@@ -1886,6 +1888,7 @@ class LoopbackCockpitServer:
         telegram_notifier: TelegramAlertNotifier | None = None,
         adaptive_strategy_lab: AdaptiveStrategyLab | None = None,
         macro_radar: MacroWeatherRadar | None = None,
+        wave_r9_chart_eye: WaveR9AdvisoryChartEye | None = None,
         phase8_bridge: Any | None = None,
         owner_recovery: Any | None = None,
         model_execution_gate: Any | None = None,
@@ -1961,6 +1964,7 @@ class LoopbackCockpitServer:
         if macro_radar is None and autonomous_trader is not None:
             macro_radar = getattr(autonomous_trader, "macro_radar", None)
         self._macro_radar: MacroWeatherRadar | None = macro_radar
+        self._wave_r9_chart_eye: WaveR9AdvisoryChartEye = wave_r9_chart_eye or WaveR9AdvisoryChartEye()
         self._last_manual_macro_refresh_mono: float = 0.0
         inferred_p8 = phase8_bridge
         if inferred_p8 is None and autonomous_trader is not None:
@@ -3189,6 +3193,19 @@ class LoopbackCockpitServer:
         snap["session_scope"] = str(session_scope)
         return assert_safe_ai_catalog_payload(snap)
 
+    def _read_wave_r9_chart_eye_snapshot(self, *, symbol: str = "EURUSD", timeframe: str = "M5") -> dict[str, Any]:
+        market_snap: dict[str, Any] | None = None
+        reader = self._market_stream_reader
+        if callable(reader):
+            try:
+                raw_ms = reader()
+                if isinstance(raw_ms, Mapping):
+                    market_snap = dict(raw_ms)
+            except Exception:
+                market_snap = None
+        snap = self._wave_r9_chart_eye.snapshot(market_snapshot=market_snap, symbol=symbol, timeframe=timeframe)
+        return assert_safe_ai_catalog_payload(snap)
+
     def _resolve_macro_radar(self) -> MacroWeatherRadar | None:
         radar = self._macro_radar
         if radar is None and self._autonomous_trader is not None:
@@ -4043,6 +4060,20 @@ class LoopbackCockpitServer:
                             self._write_json(
                                 HTTPStatus.INTERNAL_SERVER_ERROR,
                                 {"error": "Option B paper demo snapshot unavailable"},
+                            )
+                        return
+                    if route == "/api/wave-r9-chart-eye":
+                        try:
+                            qs = urllib.parse.parse_qs(parsed.query)
+                            sym_q = (qs.get("symbol") or ["EURUSD"])[0]
+                            tf_q = (qs.get("timeframe") or ["M5"])[0]
+                            eye_snap = outer._read_wave_r9_chart_eye_snapshot(symbol=sym_q, timeframe=tf_q)
+                            self._write_json(HTTPStatus.OK, eye_snap)
+                        except Exception as exc:
+                            outer._last_routing_error = type(exc).__name__
+                            self._write_json(
+                                HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": "Wave R9 advisory chart eye snapshot unavailable"},
                             )
                         return
                     if route == "/api/macro-radar":
@@ -6686,6 +6717,13 @@ class LoopbackCockpitServer:
                     self._write_json(
                         HTTPStatus.METHOD_NOT_ALLOWED,
                         {"error": "/api/telegram-alerts is strictly read-only; no trading or control mutations permitted"},
+                    )
+                    return
+
+                if route == "/api/wave-r9-chart-eye":
+                    self._write_json(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        {"error": "/api/wave-r9-chart-eye is strictly read-only advisory; no trading or valve mutations permitted"},
                     )
                     return
 

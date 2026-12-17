@@ -102,6 +102,12 @@ import {
   patchMacroWeatherRadarPanelInPlace,
 } from './macro-radar-panel.mjs';
 import {
+  STATIC_WAVE_R9_CHART_EYE,
+  normalizeWaveR9ChartEye,
+  resolveCockpitWaveR9ChartEye,
+  patchWaveR9ChartEyePanelInPlace,
+} from './wave-r9-chart-eye-panel.mjs';
+import {
   MAX_TIER_CALENDAR_BYTES,
   STATIC_TIER_CALENDAR,
   createDefaultTierCalendarUiState,
@@ -251,6 +257,7 @@ let state = {
   aiStrategyLab: STATIC_AI_STRATEGY_LAB,
   learnGuide: createDefaultLearnState(),
   macroRadar: STATIC_MACRO_RADAR,
+  waveR9ChartEye: STATIC_WAVE_R9_CHART_EYE,
   tierCalendar: STATIC_TIER_CALENDAR,
   tierCalendarUi: createDefaultTierCalendarUiState(),
   unlockDraft: '',
@@ -730,6 +737,7 @@ function handleSseEvent(eventName, dataText) {
     try {
       state.macroRadar = normalizeMacroRadar(parseUniqueJSON(dataText, MAX_AI_PAYLOAD_BYTES));
       syncMacroRadarDom();
+  syncWaveR9ChartEyeDom();
     } catch { /* Ignore malformed Macro Weather Radar frame. */ }
   }
 }
@@ -902,6 +910,7 @@ async function readAiCockpitFeeds() {
   await readDemoHighGrowth();
   await readAiStrategyLab();
   await readMacroRadar();
+  await readWaveR9ChartEye();
   await readTierCalendar();
 }
 
@@ -947,6 +956,22 @@ async function readOptionBDemo() {
     const rawOb = await readStatic(new URL('/api/option-b-demo', window.location.origin), MAX_AI_PAYLOAD_BYTES);
     state.optionBDemo = normalizeOptionBDemo(parseUniqueJSON(rawOb, MAX_AI_PAYLOAD_BYTES));
   } catch { /* Keep prior verified Option B paper demo snapshot. */ }
+}
+
+async function readWaveR9ChartEye() {
+  try {
+    const sym = encodeURIComponent(state.chartPair || 'EURUSD');
+    const tf = encodeURIComponent(state.chartTimeframe || 'M5');
+    const rawEye = await readStatic(new URL(`/api/wave-r9-chart-eye?symbol=${sym}&timeframe=${tf}`, window.location.origin), MAX_AI_PAYLOAD_BYTES);
+    state.waveR9ChartEye = normalizeWaveR9ChartEye(parseUniqueJSON(rawEye, MAX_AI_PAYLOAD_BYTES));
+  } catch { /* Keep prior verified Wave R9 advisory snapshot. */ }
+}
+
+function syncWaveR9ChartEyeDom() {
+  const panelEl = root.querySelector('[data-wave-r9-chart-eye="true"]');
+  if (panelEl) {
+    patchWaveR9ChartEyePanelInPlace(panelEl, resolveCockpitWaveR9ChartEye(state));
+  }
 }
 
 async function readMacroRadar() {
@@ -1013,6 +1038,7 @@ async function submitMacroRadarMutation(payload, focusSelector = null) {
       state.macroRadar = normalizeMacroRadar(res.macro_radar);
     } else {
       await readMacroRadar();
+  await readWaveR9ChartEye();
     }
     state.aiIssue = null;
     syncMacroRadarDom(focusSelector);
@@ -1024,6 +1050,7 @@ async function submitMacroRadarMutation(payload, focusSelector = null) {
     state.aiIssue = error instanceof Error ? error.message : 'Macro Weather Radar update failed.';
     announce(state.aiIssue);
     await readMacroRadar();
+  await readWaveR9ChartEye();
     syncMacroRadarDom(focusSelector);
   }
 }
@@ -1228,6 +1255,7 @@ async function pollLiveCockpitState() {
     await readDemoHighGrowth();
     await readAiStrategyLab();
     await readMacroRadar();
+  await readWaveR9ChartEye();
     await readTierCalendar();
     try {
       const rawTg = await readStatic(new URL('/api/telegram-alerts', window.location.origin), MAX_AI_PAYLOAD_BYTES);
@@ -1240,6 +1268,7 @@ async function pollLiveCockpitState() {
     syncOptionBDemoDom();
     syncDemoHighGrowthDom();
     syncMacroRadarDom();
+  syncWaveR9ChartEyeDom();
     syncTierCalendarDom();
     const curFeed = root.querySelector('[data-tactical-live-feed="true"]');
     if (curFeed) {
