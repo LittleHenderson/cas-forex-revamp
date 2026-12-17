@@ -6720,6 +6720,13 @@ class LoopbackCockpitServer:
                     )
                     return
 
+                if route == "/api/wave-r9-chart-eye":
+                    self._write_json(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        {"error": "/api/wave-r9-chart-eye is strictly read-only advisory; no trading or valve mutations permitted"},
+                    )
+                    return
+
                 if outer._ui_service is None:
                     self._write_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "ScopedUIService not attached"})
                     return
