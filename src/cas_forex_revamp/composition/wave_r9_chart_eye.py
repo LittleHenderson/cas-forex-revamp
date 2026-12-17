@@ -33,14 +33,14 @@ WAVE_R9_REGIMES: tuple[str, ...] = (
 
 VALIDATED_WAVE_R9_PROOF: dict[str, Any] = {
     "colour_scale_verdict": "VALIDATED",
-    "macro_f1": 1.0,
-    "macro_auroc": 1.0,
+    "macro_f1": "1.000000",
+    "macro_auroc": "1.000000",
     "walk_forward_correct": 96,
     "walk_forward_total": 96,
-    "text_baseline_macro_f1": 0.874416,
-    "macro_f1_lift_vs_8b_text": 0.125584,
-    "paired_perm_p": 0.000999,
-    "mean_glance_ms": 2.4,
+    "text_baseline_macro_f1": "0.874416",
+    "macro_f1_lift_vs_8b_text": "0.125584",
+    "paired_perm_p": "0.000999",
+    "mean_glance_ms": "2.4",
     "cas_axes_count": 56,
     "cas_axes_composition": "40 E40 + 11 R2 + 5 R1",
     "permanent_weight_edits": 0,
@@ -135,7 +135,7 @@ def classify_candles_advisory(
             "status": "STANDBY",
             "bars_analyzed": len(bars),
             "regime": "UNOBSERVED",
-            "confidence": 0.0,
+            "confidence": "0.0000",
             "advisory_summary": f"Waiting for at least 12 verified OHLC bars on {sym_clean} ({len(bars)} observed).",
             "top_cas56_axes": [],
         }
@@ -203,20 +203,25 @@ def classify_candles_advisory(
     max_s = max(raw_scores.values())
     exps = {k: math.exp(min(12.0, (v - max_s) * 2.4)) for k, v in raw_scores.items()}
     denom = sum(exps.values()) or 1.0
-    probs = {k: round(exps[k] / denom, 4) for k in WAVE_R9_REGIMES}
+    probs_num = {k: exps[k] / denom for k in WAVE_R9_REGIMES}
+    probs = {k: f"{probs_num[k]:.4f}" for k in WAVE_R9_REGIMES}
 
     best_regime = max(WAVE_R9_REGIMES, key=lambda k: raw_scores[k])
-    best_conf = round(float(probs[best_regime]), 4)
+    best_conf = f"{probs_num[best_regime]:.4f}"
 
-    cas_axes = [
-        {"axis": "C6_CHANNEL_STRUCTURE", "group": "E40", "z_score": round(r2_trend * 2.5 - 0.8, 4)},
-        {"axis": "B4_SQUEEZE_COIL_ENERGY", "group": "E40", "z_score": round((1.0 - squeeze_ratio) * 2.8, 4)},
-        {"axis": "A3_LIQUIDITY_TRAP_SWEEP", "group": "E40", "z_score": round(score_sweep * 1.4 - 0.6, 4)},
-        {"axis": "D8_EXHAUSTION_DECAY", "group": "E40", "z_score": round(score_exhaust * 1.5 - 0.5, 4)},
-        {"axis": "OP_FLOW_MOMENTUM", "group": "R1", "z_score": round((slope * n) / max(std_c, 1e-12), 4)},
-        {"axis": "REG_T_VOLATILITY_EXPANSION", "group": "R2", "z_score": round(range_exp - 1.0, 4)},
+    cas_axes_raw = [
+        ("C6_CHANNEL_STRUCTURE", "E40", r2_trend * 2.5 - 0.8),
+        ("B4_SQUEEZE_COIL_ENERGY", "E40", (1.0 - squeeze_ratio) * 2.8),
+        ("A3_LIQUIDITY_TRAP_SWEEP", "E40", score_sweep * 1.4 - 0.6),
+        ("D8_EXHAUSTION_DECAY", "E40", score_exhaust * 1.5 - 0.5),
+        ("OP_FLOW_MOMENTUM", "R1", (slope * n) / max(std_c, 1e-12)),
+        ("REG_T_VOLATILITY_EXPANSION", "R2", range_exp - 1.0),
     ]
-    cas_axes.sort(key=lambda item: abs(float(item["z_score"])), reverse=True)
+    cas_axes_raw.sort(key=lambda item: abs(item[2]), reverse=True)
+    cas_axes = [
+        {"axis": ax, "group": grp, "z_score": f"{z:.4f}"}
+        for ax, grp, z in cas_axes_raw
+    ]
 
     summaries = {
         "CLEAN_TREND_CHANNEL": f"{sym_clean} ({tf_clean}) shows directional channel structure (R^2={r2_trend:.2f}); advisory visual context only.",

@@ -74,7 +74,7 @@ class WaveR9AdvisoryChartEyeTests(unittest.TestCase):
         self.assertEqual(valve_wt_sha, EXPECTED_VALVE_WEIGHTS_SHA256)
 
         gate = load_default_forex_valve_gate()
-        sha_before = gate.weights_sha256()
+        sha_before = gate.weights_sha256
         eye = WaveR9AdvisoryChartEye()
         snap = eye.snapshot(market_snapshot={"pairs": {"EURUSD": {"candles_m5": _make_trend_candles()}}})
         self.assertTrue(snap["advisory_only"])
@@ -82,7 +82,7 @@ class WaveR9AdvisoryChartEyeTests(unittest.TestCase):
         self.assertEqual(snap["trading_authority"], "NONE")
         self.assertFalse(snap["can_mutate_valve"])
         self.assertTrue(snap["forex_meta_valve_gate_untouched"])
-        self.assertEqual(gate.weights_sha256(), sha_before)
+        self.assertEqual(gate.weights_sha256, sha_before)
 
     def test_regimes_and_fail_safe_standby(self) -> None:
         r_trend = classify_candles_advisory(_make_trend_candles(), symbol="EURUSD", timeframe="M5")
@@ -124,7 +124,16 @@ class WaveR9AdvisoryChartEyeTests(unittest.TestCase):
             self.assertFalse(payload["live_order_execution_enabled"])
             self.assertEqual(payload["trading_authority"], "NONE")
             self.assertEqual(payload["active_regime"], "CLEAN_TREND_CHANNEL")
-            self.assertEqual(payload["validated_wave_r9_proof"]["macro_f1"], 1.0)
+            self.assertEqual(payload["validated_wave_r9_proof"]["macro_f1"], "1.000000")
+            def _assert_no_floats(v):
+                self.assertFalse(isinstance(v, float), f"Unexpected float in cockpit JSON: {v!r}")
+                if isinstance(v, dict):
+                    for val in v.values():
+                        _assert_no_floats(val)
+                elif isinstance(v, list):
+                    for val in v:
+                        _assert_no_floats(val)
+            _assert_no_floats(payload)
 
             st_post, _ = _http_req(url, method="POST", token=token)
             self.assertIn(st_post, (403, 404, 405))
